@@ -315,7 +315,7 @@ if __name__ == "__main__":
     ###
     use_gpu = torch.cuda.is_available()
     dtype = torch.float64
-    n_basis = 80
+    n_basis = 100
     hidden_features = 64
     num_hidden_layers = 2
     action_features = problem.system.control_dim()
