@@ -16,7 +16,7 @@ from rational_factor.models.factor_forms import (
     QuadraticFF,
     QuadraticRFF,
 )
-from rational_factor.models.basis_functions import Basis, BetaBasis, GaussianBasis, GaussianKernelBasis
+from rational_factor.models.basis_functions import Basis, BetaBasis, SeparableGaussianBasis, GaussianKernelBasis
 from rational_factor.models.structured_matrices import DenseMatrix, as_matrix
 from rational_factor.models.structured_vectors import as_vector
 from rational_factor.tools.set import Hyperrectangle
@@ -87,15 +87,15 @@ def _basis_at_context(basis: Basis, **context: torch.Tensor) -> Basis:
         materialized.append(FixedParameters(vals))
 
     cls = type(basis)
-    if cls is GaussianBasis:
-        return GaussianBasis(materialized[0], materialized[1])
+    if cls is SeparableGaussianBasis:
+        return SeparableGaussianBasis(materialized[0], materialized[1])
     if cls is GaussianKernelBasis:
         return GaussianKernelBasis(materialized[0], materialized[1])
     if cls is BetaBasis:
         return BetaBasis(materialized[0], materialized[1], eps=getattr(basis, "eps", 1e-6))
     raise TypeError(
         f"cannot materialize action-conditioned basis of type {cls.__name__}; "
-        "expected GaussianBasis, GaussianKernelBasis, or BetaBasis"
+        "expected SeparableGaussianBasis, GaussianKernelBasis, or BetaBasis"
     )
 
 
@@ -103,7 +103,7 @@ class NeuralActionLRFF(MarkovDecisionProcess, LinearRFF):
     """LinearRFF with action-conditioned ``B`` (and typically action-conditioned ``psi``).
 
     ``a`` / ``phi`` are static. ``psi`` is supplied by the caller (usually a
-    GaussianBasis whose parameters are :class:`NeuralParameters`). ``B`` is an
+    SeparableGaussianBasis whose parameters are :class:`NeuralParameters`). ``B`` is an
     action MLP. ``log_density`` / ``propagate`` pass ``action`` so ``Omega2``,
     ``psi``, and ``B`` are evaluated at that action while ``a`` / ``phi`` broadcast.
     """

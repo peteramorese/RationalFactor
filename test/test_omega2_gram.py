@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import torch
 
-from rational_factor.models.basis_functions import GaussianBasis
+from rational_factor.models.basis_functions import SeparableGaussianBasis
 from rational_factor.models.factor_forms import LinearFF, LinearRFF
 from rational_factor.models.parameters import FixedParameters, PositiveParameters, DenseMatrixParameters
 import rational_factor.tools.propagate as propagate
@@ -71,17 +71,17 @@ def main() -> None:
     torch.manual_seed(SEED)
     n_basis, dim = 4, 2
     a_params = FixedParameters(0.4 + torch.rand(1, n_basis))
-    phi = GaussianBasis(
+    phi = SeparableGaussianBasis(
         FixedParameters(torch.randn(1, dim, n_basis)),
         PositiveParameters.set_init((1, dim, n_basis), 0.8),
         coeffs=FixedParameters(torch.ones(1, n_basis)),
     )
-    psi = GaussianBasis(
+    psi = SeparableGaussianBasis(
         FixedParameters(torch.randn(1, dim, n_basis)),
         PositiveParameters.set_init((1, dim, n_basis), 0.8),
         coeffs=FixedParameters(0.4 + torch.rand(1, n_basis)),
     )
-    h0 = GaussianBasis(
+    h0 = SeparableGaussianBasis(
         FixedParameters(torch.randn(1, dim, n_basis)),
         PositiveParameters.set_init((1, dim, n_basis), 0.8),
         coeffs=FixedParameters(0.4 + torch.rand(1, n_basis)),

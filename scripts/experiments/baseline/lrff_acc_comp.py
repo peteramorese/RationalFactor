@@ -4,7 +4,7 @@ import matplotlib.pyplot as plt
 import torch
 from torch.utils.data import DataLoader, TensorDataset
 
-from rational_factor.models.basis_functions import GaussianBasis
+from rational_factor.models.basis_functions import SeparableGaussianBasis
 from rational_factor.tools.misc import init_gaussian_basis_params_gmm
 from rational_factor.models.factor_forms import LinearRFF, LinearFF
 from rational_factor.models.parameters import (
@@ -73,8 +73,8 @@ if __name__ == "__main__":
     psi_means, psi_stds = init_gaussian_basis_params_gmm(
         x_kp1, dim, n_basis, epsilon=0.0, device=device,
     )
-    phi_basis = GaussianBasis(mean_params=phi_means, std_params=phi_stds, coeffs=None)
-    psi_basis = GaussianBasis(mean_params=psi_means, std_params=psi_stds, coeffs=None)
+    phi_basis = SeparableGaussianBasis(mean_params=phi_means, std_params=phi_stds, coeffs=None)
+    psi_basis = SeparableGaussianBasis(mean_params=psi_means, std_params=psi_stds, coeffs=None)
 
     g_coeffs = PositiveParameters.random_init(
         shape=(1, n_basis), mean=1.0, std=1.0, epsilon=1e-3
@@ -130,7 +130,7 @@ if __name__ == "__main__":
     psi0_means, psi0_stds = init_gaussian_basis_params_gmm(
         x0, dim, n_basis, epsilon=0.0, device=device,
     )
-    psi0_basis = GaussianBasis(mean_params=psi0_means, std_params=psi0_stds, coeffs=None)
+    psi0_basis = SeparableGaussianBasis(mean_params=psi0_means, std_params=psi0_stds, coeffs=None)
     init_model = LinearFF.from_rff(tran_model, h0_coeffs, psi0_basis).to(device)
 
     print("Training initial model")

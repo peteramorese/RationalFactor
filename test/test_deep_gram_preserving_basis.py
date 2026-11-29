@@ -13,7 +13,7 @@ from __future__ import annotations
 import torch
 
 from normalizing_flow.transforms import IdentityTransform
-from rational_factor.models.basis_functions import GaussianBasis
+from rational_factor.models.basis_functions import SeparableGaussianBasis
 from rational_factor.models.gram_preserving_basis import DeepGramPreservingBasis
 from rational_factor.models.index_embedding_model import IndexEmbeddingTransform
 from rational_factor.models.mlp import MLP
@@ -31,8 +31,8 @@ GRAM_ATOL = 0.015
 POS_ATOL = 1e-7
 
 
-def _random_gaussian(dim: int, n_basis: int) -> GaussianBasis:
-    return GaussianBasis(
+def _random_gaussian(dim: int, n_basis: int) -> SeparableGaussianBasis:
+    return SeparableGaussianBasis(
         FixedParameters(torch.randn(1, dim, n_basis) * 0.5),
         PositiveParameters.set_init((1, dim, n_basis), 0.7 + 0.6 * torch.rand(1).item()),
         coeffs=FixedParameters(0.5 + torch.rand(1, n_basis)),

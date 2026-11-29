@@ -4,7 +4,7 @@ from rational_factor.tools.analysis import avg_log_likelihood, check_pdf_valid, 
 from torch.utils.data import DataLoader, TensorDataset
 import numpy as np
 from pathlib import Path
-from rational_factor.models.basis_functions import GaussianBasis
+from rational_factor.models.basis_functions import SeparableGaussianBasis
 from rational_factor.models.factor_forms import QuadraticRFF, QuadraticFF, LinearRFF, LinearFF
 import rational_factor.models.train as train
 import rational_factor.models.loss as loss
@@ -63,9 +63,9 @@ if __name__ == "__main__":
 
 
     # Create basis functions
-    g_basis = GaussianBasis(phi_means, phi_stds, coeffs=g_coeffs)
-    psi_basis = GaussianBasis(psi_means, psi_stds)
-    h0_basis = GaussianBasis(psi0_means, psi0_stds, coeffs=h0_coeffs)
+    g_basis = SeparableGaussianBasis(phi_means, phi_stds, coeffs=g_coeffs)
+    psi_basis = SeparableGaussianBasis(psi_means, psi_stds)
+    h0_basis = SeparableGaussianBasis(psi0_means, psi0_stds, coeffs=h0_coeffs)
 
     # Create and train the transition model
     tran_model = LinearRFF(g_basis, psi_basis)

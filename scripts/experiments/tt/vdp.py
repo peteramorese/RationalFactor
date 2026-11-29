@@ -7,7 +7,7 @@ from torch.utils.data import DataLoader, TensorDataset
 
 from normalizing_flow.composite_model import CompositeConditionalModel, CompositeDensityModel
 from normalizing_flow.transforms import Transforms
-from rational_factor.models.basis_functions import GaussianBasis
+from rational_factor.models.basis_functions import SeparableGaussianBasis
 from rational_factor.models.mutual_bases import TTMutualBasis
 from rational_factor.models.factor_forms import LinearRFF, LinearFF
 from rational_factor.models.kde import GaussianKDE
@@ -417,8 +417,8 @@ if __name__ == "__main__":
     psi_std = PositiveParameters.random_init(
         shape=parameter_shape, mean=torch.tensor([3.0]), std=torch.tensor([1.0]), epsilon=1e-3
     ).to(device)
-    phi_primitive = GaussianBasis(mean_params=phi_means, std_params=phi_std)
-    psi_primitive = GaussianBasis(mean_params=psi_means, std_params=psi_std)
+    phi_primitive = SeparableGaussianBasis(mean_params=phi_means, std_params=phi_std)
+    psi_primitive = SeparableGaussianBasis(mean_params=psi_means, std_params=psi_std)
 
     phi_psi_mutual = TTMutualBasis(
         phi_primitive,

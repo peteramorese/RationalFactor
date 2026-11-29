@@ -9,7 +9,7 @@ from torch.utils.data import DataLoader, TensorDataset
 import rational_factor.models.loss as loss
 import rational_factor.models.train as train
 import rational_factor.tools.propagate as propagate
-from rational_factor.models.basis_functions import GaussianBasis
+from rational_factor.models.basis_functions import SeparableGaussianBasis
 from rational_factor.models.composite_model import CompositeConditionalModel, CompositeDensityModel
 from rational_factor.models.density_model import LogisticSigmoid
 from normalizing_flow.transforms import Transforms
@@ -182,9 +182,9 @@ def main() -> None:
             psi_marginal = gmm_lf.marginal(marginal_dims=range(system.dim(), 2 * system.dim()))
             psi_means, psi_stds = psi_marginal.w.means_stds()
 
-            phi_basis = GaussianBasis.from_means_stds(phi_means, phi_stds, trainable=True).to(device)
-            psi_basis = GaussianBasis.from_means_stds(psi_means, psi_stds, trainable=True).to(device)
-            psi0_basis = GaussianBasis.random_init(
+            phi_basis = SeparableGaussianBasis.from_means_stds(phi_means, phi_stds, trainable=True).to(device)
+            psi_basis = SeparableGaussianBasis.from_means_stds(psi_means, psi_stds, trainable=True).to(device)
+            psi0_basis = SeparableGaussianBasis.random_init(
                 system.dim(),
                 n_basis=n_basis,
                 offsets=torch.tensor([0.0, 20.0], device=device),
@@ -194,21 +194,21 @@ def main() -> None:
         else:
             best_loss_pretrain = float("nan")
             training_time_pretrain = 0.0
-            phi_basis = GaussianBasis.random_init(
+            phi_basis = SeparableGaussianBasis.random_init(
                 system.dim(),
                 n_basis=n_basis,
                 offsets=torch.tensor([0.0, 20.0], device=device),
                 variance=30.0,
                 min_std=1e-4,
             ).to(device)
-            psi_basis = GaussianBasis.random_init(
+            psi_basis = SeparableGaussianBasis.random_init(
                 system.dim(),
                 n_basis=n_basis,
                 offsets=torch.tensor([0.0, 20.0], device=device),
                 variance=30.0,
                 min_std=1e-4,
             ).to(device)
-            psi0_basis = GaussianBasis.random_init(
+            psi0_basis = SeparableGaussianBasis.random_init(
                 system.dim(),
                 n_basis=n_basis,
                 offsets=torch.tensor([0.0, 20.0], device=device),

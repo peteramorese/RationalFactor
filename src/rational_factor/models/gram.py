@@ -1,4 +1,4 @@
-"""Gram tensors for vectors of 1D basis functions.
+"""Gaussian and one-dimensional basis Gram tensors.
 
 Each basis family gets a ``*Gram`` class that owns its product-integral logic and
 exposes a shared n-way ``log_gram`` / ``gram`` API. Add a new family by subclassing
@@ -162,6 +162,54 @@ class GaussianGram(Basis1DGram):
         )
         domain = cls.dim_integral(m, std_m, lows, highs)
         return log_norm + domain.clamp_min(torch.finfo(means[0].dtype).tiny).log()
+
+
+class FullGaussianGram:
+    """Full-space n-way Gram tensors of (possibly full-covariance) Gaussian PDFs.
+
+    Each factor is (means, covariances, amplitudes) with respective shapes
+    (batch, n, d), (batch, n, d, d), and (batch, n). Different factors may
+    have different basis counts, and a leading parameter batch may be 1.
+    Supports arbitrary positive-definite covariance matrices; all calculations
+    preserve autograd. Box integrals are not available in closed form here.
+    """
+
+    @staticmethod
+    def gram(*factors: tuple[torch.Tensor, torch.Tensor, torch.Tensor]) -> torch.Tensor:
+        if not factors:
+            raise ValueError("at least one Gaussian factor is required")
+        d = factors[0][0].shape[-1]
+        if any(mu.shape[-1] != d for mu, _, _ in factors):
+            raise ValueError("Gaussian factors must have the same dimension")
+        batch = torch.broadcast_shapes(*(mu.shape[:1] for mu, _, _ in factors))[0]
+        sizes = [mu.shape[1] for mu, _, _ in factors]
+        total_precision = total_linear = total_constant = total_logdet = amplitude = None
+        for k, (mean, covariance, coeff) in enumerate(factors):
+            view = (batch, *([1] * k), sizes[k], *([1] * (len(factors) - k - 1)))
+            mean = mean.expand(batch, -1, -1).reshape(*view, d)
+            covariance = covariance.expand(batch, -1, -1, -1).reshape(*view, d, d)
+            coeff = coeff.expand(batch, -1).reshape(*view)
+            chol = torch.linalg.cholesky(covariance)
+            precision = torch.cholesky_inverse(chol)
+            linear = (precision @ mean[..., None]).squeeze(-1)
+            constant = (mean * linear).sum(-1)
+            logdet = 2 * torch.log(torch.diagonal(chol, dim1=-2, dim2=-1)).sum(-1)
+            total_precision = precision if total_precision is None else total_precision + precision
+            total_linear = linear if total_linear is None else total_linear + linear
+            total_constant = constant if total_constant is None else total_constant + constant
+            total_logdet = logdet if total_logdet is None else total_logdet + logdet
+            amplitude = coeff if amplitude is None else amplitude * coeff
+        if len(factors) == 1:
+            return amplitude
+        chol = torch.linalg.cholesky(total_precision)
+        combined_mean = torch.cholesky_solve(total_linear[..., None], chol).squeeze(-1)
+        logdet_precision = 2 * torch.log(torch.diagonal(chol, dim1=-2, dim2=-1)).sum(-1)
+        log_overlap = -0.5 * (
+            (len(factors) - 1) * d * math.log(2 * math.pi)
+            + total_logdet + logdet_precision
+            + total_constant - (total_linear * combined_mean).sum(-1)
+        )
+        return log_overlap.exp() * amplitude
 
 
 class BetaGram(Basis1DGram):

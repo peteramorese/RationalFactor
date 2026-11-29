@@ -5,7 +5,7 @@ from torch.utils.data import DataLoader, TensorDataset
 
 from rational_factor.models.factor_forms import LinearRFF, LinearFF
 from rational_factor.models.tt.tt_basis import TTBasis
-from rational_factor.models.basis_functions import GaussianBasis
+from rational_factor.models.basis_functions import SeparableGaussianBasis
 from rational_factor.models.parameters import (
     PositiveParameters,
     TrainableParameters,
@@ -121,8 +121,8 @@ if __name__ == "__main__":
         std=torch.tensor([0.5]),
         epsilon=gaussian_std_epsilon,
     ).to(device, dtype=dtype)
-    phi_primitive = GaussianBasis(mean_params=phi_means, std_params=phi_std)
-    psi_primitive = GaussianBasis(mean_params=psi_means, std_params=psi_std)
+    phi_primitive = SeparableGaussianBasis(mean_params=phi_means, std_params=phi_std)
+    psi_primitive = SeparableGaussianBasis(mean_params=psi_means, std_params=psi_std)
 
     # Coefficient-free NestedTT bases: tensor-product of 1-D primitives only.
     phi_basis = TTBasis(phi_primitive, nested_depth=depth)

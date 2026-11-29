@@ -41,6 +41,24 @@ class StandardNormalDensity(DensityModel):
 
     def dtype_device(self):
         return self._anchor.dtype, self._anchor.device
+    
+
+class Gaussian(DensityModel):
+    """Gaussian density on ``R^d``."""
+
+    def __init__(self, mean: torch.Tensor, cov: torch.Tensor, batch_shape: tuple[int, ...] | int = (1,)):
+        super().__init__(features=mean.shape[1], batch_shape=batch_shape)
+        self.mean = mean
+        self.cov = cov
+
+    def log_density(self, x: torch.Tensor, **contexts: torch.Tensor) -> torch.Tensor:
+        return torch.distributions.MultivariateNormal(self.mean, self.cov).log_prob(x)
+
+    def sample(self, n_samples: int, **contexts: torch.Tensor) -> torch.Tensor:
+        return torch.distributions.MultivariateNormal(self.mean, self.cov).sample((n_samples,))
+
+    def supremum_bound(self) -> torch.Tensor:
+        return torch.ones_like(self.mean)
 
 
 class SeparableBeta(DensityModel):

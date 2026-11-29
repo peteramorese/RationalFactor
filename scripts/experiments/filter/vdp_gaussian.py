@@ -2,7 +2,7 @@ import torch
 from torch.utils.data import DataLoader, TensorDataset
 from rational_factor.systems.base import sample_io_pairs, sample_observation_pairs, simulate, SystemObservationDistribution, SystemTransitionDistribution
 from rational_factor.systems.problems import PARTIALLY_OBSERVABLE_PROBLEMS
-from rational_factor.models.basis_functions import GaussianBasis
+from rational_factor.models.basis_functions import SeparableGaussianBasis
 from rational_factor.models.factor_forms import LinearRF, LinearR2FF, Linear2FF, LinearFF, LinearRFF
 import rational_factor.models.train as train
 import rational_factor.models.loss as loss
@@ -75,11 +75,11 @@ if __name__ == "__main__":
     o_dataloader = DataLoader(TensorDataset(o_data, x_data), batch_size=batch_size, shuffle=True, pin_memory=use_gpu)
 
     # Create basis functions
-    phi_basis  = GaussianBasis.random_init(system.dim(), n_basis=n_basis, offsets=torch.tensor([0.0, 30.0], device=device), variance=20.0, min_std=1e-3, block_size=block_size).to(device)
-    psi_basis  = GaussianBasis.random_init(system.dim(), n_basis=n_basis, offsets=torch.tensor([0.0, 30.0], device=device), variance=20.0, min_std=1e-3, block_size=block_size).to(device)
-    psi0_basis = GaussianBasis.random_init(system.dim(), n_basis=n_basis, offsets=torch.tensor([0.0, 30.0], device=device), variance=20.0, min_std=1e-3, block_size=block_size).to(device)
-    xi_basis   = GaussianBasis.random_init(system.dim(), n_basis=n_basis, offsets=torch.tensor([0.0, 30.0], device=device), variance=20.0, min_std=1e-3, block_size=block_size).to(device)
-    zeta_basis = GaussianBasis.random_init(system.observation_dim(), n_basis=n_basis, offsets=torch.tensor([0.0, 30.0], device=device), variance=20.0, min_std=1e-3, block_size=block_size).to(device)
+    phi_basis  = SeparableGaussianBasis.random_init(system.dim(), n_basis=n_basis, offsets=torch.tensor([0.0, 30.0], device=device), variance=20.0, min_std=1e-3, block_size=block_size).to(device)
+    psi_basis  = SeparableGaussianBasis.random_init(system.dim(), n_basis=n_basis, offsets=torch.tensor([0.0, 30.0], device=device), variance=20.0, min_std=1e-3, block_size=block_size).to(device)
+    psi0_basis = SeparableGaussianBasis.random_init(system.dim(), n_basis=n_basis, offsets=torch.tensor([0.0, 30.0], device=device), variance=20.0, min_std=1e-3, block_size=block_size).to(device)
+    xi_basis   = SeparableGaussianBasis.random_init(system.dim(), n_basis=n_basis, offsets=torch.tensor([0.0, 30.0], device=device), variance=20.0, min_std=1e-3, block_size=block_size).to(device)
+    zeta_basis = SeparableGaussianBasis.random_init(system.observation_dim(), n_basis=n_basis, offsets=torch.tensor([0.0, 30.0], device=device), variance=20.0, min_std=1e-3, block_size=block_size).to(device)
 
     # Train a fake transition model to get a good wrap dtf and warm start the phi and psi basis functions
     warm_start_tran_model = LinearRFF(phi_basis, psi_basis).to(device)

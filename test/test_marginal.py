@@ -2,7 +2,7 @@
 Randomized checks that 2D marginals of FF density models integrate to ~1.
 
 Basis marginal conventions in this test:
-  - QuadraticExpBasis, UnnormalizedBetaBasis, GaussianBasis, BetaBasis: marginal_dims = coordinate indices to *keep* (always two).
+  - QuadraticExpBasis, UnnormalizedBetaBasis, SeparableGaussianBasis, BetaBasis: marginal_dims = coordinate indices to *keep* (always two).
 
 Models are built like scripts/composite_experiments/vdp_nfdf_gaussian.py: bases from
 `random_init`, then `LinearFF.from_rff` / `Linear2FF.from_r2ff` / `QuadraticFF.from_rff`.
@@ -24,7 +24,7 @@ import torch
 
 from rational_factor.models.basis_functions import (
     BetaBasis,
-    GaussianBasis,
+    SeparableGaussianBasis,
     QuadraticExpBasis,
     UnnormalizedBetaBasis,
 )
@@ -55,7 +55,7 @@ PLOT_MARGINALS = True
 PLOT_PATH = Path("figures/test_marginal__2d_marginals.png")
 N_PLOT_POINTS = 80
 
-# `random_init` hyperparameters (same spirit as vdp_nfdf_gaussian.py for GaussianBasis)
+# `random_init` hyperparameters (same spirit as vdp_nfdf_gaussian.py for SeparableGaussianBasis)
 VARIANCE = 20.0
 # QuadraticExpBasis: small variance + centered offsets so modes sit near 0 and most mass
 # lies inside the quadratic_exp MC box (-10, 10) (large VARIANCE spreads exp(a x^2+b x) tails).
@@ -67,7 +67,7 @@ UNNORMALIZED_BETA_OFFSETS = (0.0, 0.0)
 UNNORMALIZED_BETA_VARIANCE = 1.0
 UNNORMALIZED_BETA_MIN_CONCENTRATION = 1.0
 UNNORMALIZED_BETA_EPS = 1e-6
-# GaussianBasis.random_init (cf. scripts using offsets [0, 30], variance 20)
+# SeparableGaussianBasis.random_init (cf. scripts using offsets [0, 30], variance 20)
 GAUSSIAN_OFFSETS = (0.0, 30.0)
 GAUSSIAN_MIN_STD = 1e-3
 # BetaBasis.random_init
@@ -87,7 +87,7 @@ ERF_BOX = (-6.0, 6.0)
 # ---------------------------------------------------------------------------
 
 SeparableBasisType = (
-    Type[QuadraticExpBasis] | Type[UnnormalizedBetaBasis] | Type[GaussianBasis] | Type[BetaBasis]
+    Type[QuadraticExpBasis] | Type[UnnormalizedBetaBasis] | Type[SeparableGaussianBasis] | Type[BetaBasis]
 )
 
 # (basis class, how marginal_dims is interpreted, per-dim domain (low, high) for MC)
@@ -95,7 +95,7 @@ _BASIS_REGISTRY: dict[str, tuple[SeparableBasisType, str, tuple[float, float]]] 
     "quadratic_exp": (QuadraticExpBasis, "keep", (-10.0, 10.0)),
     # Use near-full support to match analytic Beta integrals in basis marginal/Omega ops.
     "unnormalized_beta": (UnnormalizedBetaBasis, "keep", (1e-6, 1.0 - 1e-6)),
-    "gaussian": (GaussianBasis, "keep", (-12.0, 12.0)),
+    "gaussian": (SeparableGaussianBasis, "keep", (-12.0, 12.0)),
     "beta": (BetaBasis, "keep", (1e-6, 1.0 - 1e-6)),
 }
 

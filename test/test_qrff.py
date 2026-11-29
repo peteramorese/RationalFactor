@@ -2,7 +2,7 @@ import torch
 import rational_factor.systems.truth_models as truth_models
 from rational_factor.systems.base import sample_trajectories, create_transition_data_matrix
 from torch.utils.data import DataLoader, TensorDataset
-from rational_factor.models.basis_functions import GaussianBasis
+from rational_factor.models.basis_functions import SeparableGaussianBasis
 from rational_factor.models.factor_forms import QuadraticRFF, QuadraticFF
 import rational_factor.models.train as train
 import rational_factor.models.loss as loss
@@ -43,9 +43,9 @@ if __name__ == "__main__":
     xp_dataloader = DataLoader(TensorDataset(x_kp1, x_k), batch_size=batch_size, shuffle=True, pin_memory=use_gpu)
 
     # Create basis functions
-    phi_basis =  GaussianBasis.set_init(system.dim(), n_basis=n_basis, offsets=torch.tensor([0.0, 0.5]))
-    psi_basis =  GaussianBasis.set_init(system.dim(), n_basis=n_basis, offsets=torch.tensor([0.0, 0.5]))
-    psi0_basis = GaussianBasis.set_init(system.dim(), n_basis=n_basis, offsets=torch.tensor([0.0, 0.5]))
+    phi_basis =  SeparableGaussianBasis.set_init(system.dim(), n_basis=n_basis, offsets=torch.tensor([0.0, 0.5]))
+    psi_basis =  SeparableGaussianBasis.set_init(system.dim(), n_basis=n_basis, offsets=torch.tensor([0.0, 0.5]))
+    psi0_basis = SeparableGaussianBasis.set_init(system.dim(), n_basis=n_basis, offsets=torch.tensor([0.0, 0.5]))
 
     # Create and train the transition model
     tran_model = QuadraticRFF(phi_basis, psi_basis)

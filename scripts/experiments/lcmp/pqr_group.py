@@ -10,7 +10,7 @@ from torch.utils.data import DataLoader, TensorDataset
 import rational_factor.models.loss as loss
 import rational_factor.models.train as train
 import rational_factor.tools.propagate as propagate
-from rational_factor.models.basis_functions import GaussianBasis
+from rational_factor.models.basis_functions import SeparableGaussianBasis
 from rational_factor.models.composite_model import CompositeConditionalModel, CompositeDensityModel
 from normalizing_flow.transforms import Transforms, IdentityTransform, StackedTransform
 from rational_factor.models.density_model import LogisticSigmoid
@@ -118,8 +118,8 @@ def main() -> None:
     zp_marginal = gmm_lf.marginal(marginal_dims=range(system.dim(), 2 * system.dim()))
     zp_means, zp_stds = zp_marginal.w.means_stds()
 
-    phi_basis = GaussianBasis.from_means_stds(z_means, z_stds, trainable=False).to(device)
-    psi_basis = GaussianBasis.from_means_stds(zp_means, zp_stds, trainable=False).to(device)
+    phi_basis = SeparableGaussianBasis.from_means_stds(z_means, z_stds, trainable=False).to(device)
+    psi_basis = SeparableGaussianBasis.from_means_stds(zp_means, zp_stds, trainable=False).to(device)
     lrff = LinearRFF(phi_basis, psi_basis, a_fixed=weights.to(device)).to(device)
 
     mover_density = CompositeConditionalModel([mover], lrff).to(device)
@@ -151,7 +151,7 @@ def main() -> None:
     mover_joint = StackedTransform([mover_trained, mover_trained])
     #z_joint_data, _ = mover_joint(y_joint_data)
 
-    psi0_basis = GaussianBasis.random_init(system.dim(), n_basis=n_basis, offsets=torch.tensor([0.0, 20.0], device=device), variance=30.0, min_std=1e-4).to(device)
+    psi0_basis = SeparableGaussianBasis.random_init(system.dim(), n_basis=n_basis, offsets=torch.tensor([0.0, 20.0], device=device), variance=30.0, min_std=1e-4).to(device)
 
     ff = LinearFF(lrff.get_a(), phi_basis, psi0_basis).to(device)
 

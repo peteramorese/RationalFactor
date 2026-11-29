@@ -9,7 +9,7 @@ from torch.utils.data import DataLoader, TensorDataset
 import rational_factor.models.loss as loss
 import rational_factor.models.train as train
 import rational_factor.tools.propagate as propagate
-from rational_factor.models.basis_functions import GaussianBasis
+from rational_factor.models.basis_functions import SeparableGaussianBasis
 from rational_factor.models.composite_model import CompositeDensityModel, CompositeRFandR2FF
 from rational_factor.models.density_model import LogisticSigmoid
 from normalizing_flow.transforms import Transforms
@@ -253,10 +253,10 @@ def main() -> None:
         )
         zeta_means, zeta_stds = zeta_marginal.w.means_stds()
 
-        phi_basis = GaussianBasis.from_means_stds(phi_means, phi_stds, trainable=True).to(device)
-        psi_basis = GaussianBasis.from_means_stds(psi_means, psi_stds, trainable=True).to(device)
-        xi_basis = GaussianBasis.from_means_stds(xi_means, xi_stds, trainable=True).to(device)
-        zeta_basis = GaussianBasis.from_means_stds(zeta_means, zeta_stds, trainable=True).to(device)
+        phi_basis = SeparableGaussianBasis.from_means_stds(phi_means, phi_stds, trainable=True).to(device)
+        psi_basis = SeparableGaussianBasis.from_means_stds(psi_means, psi_stds, trainable=True).to(device)
+        xi_basis = SeparableGaussianBasis.from_means_stds(xi_means, xi_stds, trainable=True).to(device)
+        zeta_basis = SeparableGaussianBasis.from_means_stds(zeta_means, zeta_stds, trainable=True).to(device)
 
         if use_nftf:
             tran_obs_model = CompositeRFandR2FF(
@@ -327,7 +327,7 @@ def main() -> None:
             use_best="val_mle",
         )
 
-        psi0_basis = GaussianBasis.random_init(
+        psi0_basis = SeparableGaussianBasis.random_init(
             system.dim(),
             n_basis=n_basis,
             offsets=torch.tensor([0.0, 20.0], device=device),
