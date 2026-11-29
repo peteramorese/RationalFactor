@@ -1,9 +1,10 @@
 import torch
 import copy
 import itertools
-from .basis_functions import Basis, SeparableBasis, NonnegativeBasis
+from .basis_functions import Basis, SeparableBasis, NonnegativeBasis, GaussianBasis
 from .density_model import DensityModel, ConditionalDensityModel, MarkovTransitionModel
-from .parameters import Parameters, FixedParameters
+from .distributions import Gaussian
+from .parameters import Parameters, FixedParameters, PSDMatrixParameters
 from .structured_matrices import Matrix, DenseMatrix, as_matrix
 from .structured_vectors import as_vector, Vector
 from rational_factor.tools.set import Hyperrectangle
@@ -54,6 +55,7 @@ class LinearRFF(MarkovTransitionModel):
 
         self.B = B
         self.numerical_tolerance = numerical_tolerance
+        self._supports_set_complement = True
 
         if register_modules:
             param_modules, coeff_modules = Basis.get_deduplicated_module_list([phi, psi])
@@ -145,6 +147,11 @@ class LinearRFF(MarkovTransitionModel):
             renormalize_h=False, register_modules=False)
 
     def propagate_set_complement(self, belief: "LinearFF", set: Hyperrectangle) -> "LinearFF":
+        if not self._supports_set_complement:
+            raise NotImplementedError(
+                f"{type(self).__name__} does not support propagate_set_complement: "
+                "Gaussian-mixture closure is not preserved by obstacle exclusion."
+            )
         if not isinstance(belief, LinearFF):
             raise TypeError(
                 "LinearRFF.propagate_set_complement expects a LinearFF belief, got "
@@ -174,6 +181,190 @@ class LinearRFF(MarkovTransitionModel):
 
         return LinearFF(self.a, self.phi, FixedParameters(cp), self.psi, numerical_tolerance=belief.numerical_tolerance,
             renormalize_h=False, register_modules=False)
+
+
+class GaussianResidualLRFF(LinearRFF):
+    r"""Correlated Gaussian transport plus a normalized residual linear RFF.
+
+    phi and psi must be full-covariance GaussianBasis instances. The joint
+    Gaussian over [x,y] is defined by q_mean (batch, 2*d) and q_cov, a
+    PSDMatrixParameters provider of a (batch, 2*d, 2*d) covariance.
+
+    The certified scale tau ensures that each residual input function
+        u_i(x) = a_i [phi_i(x) - tau * eta_i(x)]
+    is nonnegative, where eta_i(x) = integral q(x,y) phi_i(y) dy.
+    Propagation preserves full-space Gaussian-mixture closure but does not
+    support exclusion of an obstacle region.
+    """
+
+    def __init__(self, a: Parameters, phi: GaussianBasis, psi: GaussianBasis,
+                 B: Parameters, q_mean: Parameters, q_cov: PSDMatrixParameters,
+                 numerical_tolerance: float = 1e-20,
+                 register_modules: bool = True, tau_fraction: float = 0.9):
+        if not isinstance(phi, GaussianBasis) or not isinstance(psi, GaussianBasis):
+            raise TypeError("phi and psi must be full-covariance GaussianBasis instances")
+        if not isinstance(q_cov, PSDMatrixParameters):
+            raise TypeError("q_cov must be a PSDMatrixParameters provider")
+        if not isinstance(q_mean, Parameters):
+            raise TypeError("q_mean must be a Parameters provider")
+        if not 0.0 <= tau_fraction <= 1.0:
+            raise ValueError("tau_fraction must lie in [0, 1]")
+
+        super().__init__(a, phi, psi, B, numerical_tolerance=numerical_tolerance,
+                         register_modules=register_modules)
+        self._supports_set_complement = False
+        self.q_mean = q_mean
+        self.q_cov = q_cov
+        self.tau_fraction = tau_fraction
+        self._joint_parameters()  # Validate shapes at construction.
+
+        if register_modules:
+            seen = {id(mod) for group in (self._param_modules,
+                                           self._coeff_modules,
+                                           self._matrix_param_modules)
+                    for mod in group}
+            extra = []
+            for provider in (q_mean, q_cov):
+                for mod in provider.parameter_modules():
+                    if id(mod) not in seen:
+                        extra.append(mod)
+                        seen.add(id(mod))
+            self._joint_param_modules = torch.nn.ModuleList(extra)
+
+    def _joint_parameters(self, **context: torch.Tensor):
+        """Return the joint [x,y] mean/covariance without detaching gradients."""
+        mean = self.q_mean(**context)
+        cov = self.q_cov(**context).to_dense()
+        if mean.ndim == 1:
+            mean = mean.unsqueeze(0)
+        if cov.ndim == 2:
+            cov = cov.unsqueeze(0)
+        d = self.phi.dim()
+        if mean.ndim != 2 or mean.shape[-1] != 2*d:
+            raise ValueError(f"q_mean() must have shape (batch, {2*d})")
+        if cov.ndim != 3 or cov.shape[-2:] != (2*d, 2*d):
+            raise ValueError(f"q_cov() must have shape (batch, {2*d}, {2*d})")
+        batch = torch.broadcast_shapes(mean.shape[:1], cov.shape[:1],
+                                       (self.phi.batch_size(),))[0]
+        return mean.expand(batch, -1), cov.expand(batch, -1, -1)
+
+    def _joint(self, **context: torch.Tensor) -> Gaussian:
+        mean, cov = self._joint_parameters(**context)
+        return Gaussian(mean, cov, batch_shape=(mean.shape[0],))
+
+    def _normalization(self, **context: torch.Tensor):
+        eta = self.phi.propagate_through(self._joint(**context), **context)
+        bounds = self.phi.domination_bounds(eta, **context)
+        tau = self.tau_fraction * bounds.min(dim=-1).values  # shape (batch,)
+        a = Basis._coeff_tensor(self.a(**context))
+        if a.ndim == 1:
+            a = a.unsqueeze(0)
+        # beta_j = <psi_j, a^T phi>; each basis includes its own coeffs.
+        beta = torch.matmul(self.psi.Omega2(self.phi, **context).to_dense(),
+                            a.unsqueeze(-1)).squeeze(-1)
+        if torch.any(beta <= 0):
+            raise ValueError("normalization beta must be strictly positive")
+        if bool((a < 0).any()):
+            raise ValueError("a must be nonnegative for a positive Markov kernel")
+        phi_coeffs = Basis._coeff_tensor(self.phi.coeffs(**context))
+        psi_coeffs = Basis._coeff_tensor(self.psi.coeffs(**context))
+        if bool((phi_coeffs < 0).any()) or bool((psi_coeffs < 0).any()):
+            raise ValueError("Gaussian basis coefficients must be nonnegative")
+        B = as_matrix(self.B(**context)).to_dense()
+        atol = 1e-5 if B.dtype in (torch.float16, torch.float32, torch.bfloat16) else 1e-10
+        if bool((B < -atol).any()) or not bool(torch.allclose(
+                B.sum(-1), torch.ones_like(B.sum(-1)), rtol=0, atol=atol)):
+            raise ValueError("B must be nonnegative and row-stochastic")
+        return eta, tau, beta, a
+
+    def domination_bounds(self, **context: torch.Tensor) -> torch.Tensor:
+        """Exact per-component ratios inf_x phi_i(x)/eta_i(x)."""
+        eta = self.phi.propagate_through(self._joint(**context), **context)
+        return self.phi.domination_bounds(eta, **context)
+
+    def get_tau(self, **context: torch.Tensor) -> torch.Tensor:
+        """Maximum certified joint-Gaussian scale times tau_fraction, per batch."""
+        return self.tau_fraction * self.domination_bounds(**context).min(dim=-1).values
+
+    def log_density(self, xp: torch.Tensor, *, conditioner: torch.Tensor,
+                    **context: torch.Tensor):
+        eta, tau, beta, a = self._normalization(**context)
+        x = conditioner
+        phi_x = self.phi(x, **context)
+        phi_y = self.phi(xp, **context)
+        psi_y = self.psi(xp, **context)
+        u_x = a * (phi_x - tau[..., None] * eta(x, **context))
+        B = as_matrix(self.B(**context)).to_dense()
+        basis_out = torch.matmul(B, (psi_y / beta).unsqueeze(-1)).squeeze(-1)
+        residual = (u_x * basis_out).sum(-1)
+        mean, cov = self._joint_parameters(**context)
+        joint_log = torch.distributions.MultivariateNormal(
+            mean, covariance_matrix=cov).log_prob(torch.cat((x, xp), dim=-1))
+        interaction = tau * torch.exp(joint_log) + residual
+        gx = (a * phi_x).sum(-1)
+        gy = (a * phi_y).sum(-1)
+        tiny = torch.finfo(gx.dtype).tiny
+        return (torch.log(gy.clamp_min(tiny))
+                + torch.log(interaction.clamp_min(tiny))
+                - torch.log(gx.clamp_min(tiny))).reshape(-1)
+
+    def propagate(self, belief: "LinearFF") -> "LinearFF":
+        """Exact full-space propagation; h gains a fixed number of Gaussians.
+
+        The belief must share the identical a, phi parameters with this model,
+        so that the rational denominator cancels algebraically.
+        """
+        if not isinstance(belief, LinearFF):
+            raise TypeError("GaussianResidualLRFF.propagate requires a LinearFF")
+        if belief.a is not self.a or belief.phi is not self.phi:
+            raise ValueError("belief must share a and phi with this transition")
+        if not isinstance(belief.psi, GaussianBasis):
+            raise TypeError("the belief's h basis must be GaussianBasis")
+        eta, tau, beta, a = self._normalization()
+        c = Basis._coeff_tensor(belief.c())
+        if c.ndim == 1:
+            c = c.unsqueeze(0)
+        if belief.is_auto_normalized():
+            c = belief.norm_constant() * c
+
+        # Residual: integral u_i(x) h(x) dx = a_i * (<phi_i,h> - tau*<eta_i,h>).
+        overlap_phi = self.phi.Omega2(belief.psi).to_dense()
+        overlap_eta = eta.Omega2(belief.psi).to_dense()
+        weights = a * (
+            torch.matmul(overlap_phi, c.unsqueeze(-1)).squeeze(-1)
+            - tau[..., None] * torch.matmul(overlap_eta, c.unsqueeze(-1)).squeeze(-1)
+        )
+        B = as_matrix(self.B()).to_dense()
+        c_residual = torch.matmul(B.transpose(-1, -2),
+                                  weights.unsqueeze(-1)).squeeze(-1) / beta
+
+        # Gaussian transport: swap joint [x,y] to [y,x], since propagate_through
+        # integrates over its SECOND argument. Each input h Gaussian generates
+        # exactly one full Gaussian in the output with no component explosion.
+        mean, cov = self._joint_parameters()
+        d = self.phi.dim()
+        index = torch.cat((torch.arange(d, 2*d, device=mean.device),
+                           torch.arange(d, device=mean.device)))
+        swapped = Gaussian(mean.index_select(-1, index),
+                           cov.index_select(-2, index).index_select(-1, index),
+                           batch_shape=(mean.shape[0],))
+        transported = belief.psi.propagate_through(swapped)
+        output_basis = self.psi
+        m1, s1 = transported.means_covariances()
+        m2, s2 = output_basis.means_covariances()
+        new_mean = torch.cat((m1, m2), dim=1)
+        new_cov = torch.cat((s1, s2), dim=1)
+        new_amplitude = torch.cat((Basis._coeff_tensor(transported.coeffs()),
+                                   Basis._coeff_tensor(output_basis.coeffs())), dim=-1)
+        new_basis = GaussianBasis(
+            FixedParameters(new_mean), FixedParameters(new_cov),
+            FixedParameters(new_amplitude),
+        )
+        new_c = torch.cat((tau[..., None] * c, c_residual), dim=-1)
+        return LinearFF(self.a, self.phi, FixedParameters(new_c), new_basis,
+                        numerical_tolerance=belief.numerical_tolerance,
+                        renormalize_h=False, register_modules=False)
+
 
 
 class LinearFF(DensityModel):

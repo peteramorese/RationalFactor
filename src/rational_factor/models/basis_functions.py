@@ -1,4 +1,5 @@
 import math
+from typing import TYPE_CHECKING
 
 import torch
 from abc import abstractmethod
@@ -6,10 +7,12 @@ from functools import lru_cache
 from numpy.polynomial.legendre import leggauss
 
 from .parameters import Parameters, FixedParameters, TrainableParameters, PositiveParameters, OneVectorParameters
-from .gram import BetaGram, GaussianGram
+from .gram import BetaGram, GaussianGram, FullGaussianGram
 from .structured_matrices import Banded, DenseMatrix
-
 from rational_factor.tools.set import Hyperrectangle
+
+if TYPE_CHECKING:
+    from .distributions import Gaussian
 
 class Basis:
     def __init__(self, 
@@ -370,7 +373,7 @@ class SeparableBasis(Basis):
         )
 
 
-class GaussianBasis(SeparableBasis, NonnegativeBasis):
+class SeparableGaussianBasis(SeparableBasis, NonnegativeBasis):
     """Separable product of 1D normal PDFs N(x | mean, std^2)."""
 
     def __init__(
@@ -417,8 +420,33 @@ class GaussianBasis(SeparableBasis, NonnegativeBasis):
         log_val = GaussianGram.log_gram((mu,), (std,), lows=lows_b, highs=highs_b)
         return log_val if return_log else torch.exp(log_val)
 
-    def Omega2_dim(self, other: "GaussianBasis", domain: Hyperrectangle = None, return_log: bool = False, **context : torch.Tensor):
-        assert isinstance(other, GaussianBasis), "other must be GaussianBasis"
+    def Omega2(self, other: Basis, domain: Hyperrectangle = None, **context: torch.Tensor):
+        # Preserve the fast separable GaussianGram path for the old basis, but
+        # allow mixed full/separable overlaps when a full Gaussian is involved.
+        if isinstance(other, GaussianBasis):
+            if domain is not None:
+                raise NotImplementedError("Mixed full-Gaussian box overlaps are not implemented")
+            value = other.Omega2(self, **context).to_dense().transpose(-1, -2)
+            return DenseMatrix(value)
+        return super().Omega2(other, domain=domain, **context)
+
+    def Omega3(self, other1: Basis, other2: Basis, domain: Hyperrectangle = None,
+               **context: torch.Tensor):
+        if isinstance(other1, GaussianBasis) or isinstance(other2, GaussianBasis):
+            if domain is not None:
+                raise NotImplementedError("Mixed full-Gaussian box overlaps are not implemented")
+            return GaussianBasis._gram_integral((self, other1, other2), **context)
+        return super().Omega3(other1, other2, domain=domain, **context)
+
+    def Omega22(self, other: Basis, domain: Hyperrectangle = None, **context: torch.Tensor):
+        if isinstance(other, GaussianBasis):
+            if domain is not None:
+                raise NotImplementedError("Mixed full-Gaussian box overlaps are not implemented")
+            return DenseMatrix(GaussianBasis._gram_integral((self, self, other, other), **context))
+        return super().Omega22(other, domain=domain, **context)
+
+    def Omega2_dim(self, other: "SeparableGaussianBasis", domain: Hyperrectangle = None, return_log: bool = False, **context : torch.Tensor):
+        assert isinstance(other, SeparableGaussianBasis), "other must be SeparableGaussianBasis"
         assert self.dim() == other.dim(), "Basis functions must have the same dimension"
         mu1, std1 = self.means_stds(**context)
         mu2, std2 = other.means_stds(**context)
@@ -429,14 +457,14 @@ class GaussianBasis(SeparableBasis, NonnegativeBasis):
 
     def Omega3_dim(
         self,
-        other1: "GaussianBasis",
-        other2: "GaussianBasis",
+        other1: "SeparableGaussianBasis",
+        other2: "SeparableGaussianBasis",
         domain: Hyperrectangle = None,
         return_log: bool = False,
         **context : torch.Tensor,
     ):
-        assert isinstance(other1, GaussianBasis), "other1 must be GaussianBasis"
-        assert isinstance(other2, GaussianBasis), "other2 must be GaussianBasis"
+        assert isinstance(other1, SeparableGaussianBasis), "other1 must be SeparableGaussianBasis"
+        assert isinstance(other2, SeparableGaussianBasis), "other2 must be SeparableGaussianBasis"
         assert self.dim() == other1.dim() == other2.dim(), "Basis functions must have the same dimension"
         mu1, std1 = self.means_stds(**context)
         mu2, std2 = other1.means_stds(**context)
@@ -446,8 +474,8 @@ class GaussianBasis(SeparableBasis, NonnegativeBasis):
         log_val = GaussianGram.log_gram((mu1, mu2, mu3), (std1, std2, std3), lows=lows_b, highs=highs_b)
         return log_val if return_log else torch.exp(log_val)
 
-    def Omega22_dim(self, other: "GaussianBasis", domain: Hyperrectangle = None, return_log: bool = False, **context : torch.Tensor):
-        assert isinstance(other, GaussianBasis), "other must be GaussianBasis"
+    def Omega22_dim(self, other: "SeparableGaussianBasis", domain: Hyperrectangle = None, return_log: bool = False, **context : torch.Tensor):
+        assert isinstance(other, SeparableGaussianBasis), "other must be SeparableGaussianBasis"
         assert self.dim() == other.dim(), "Basis functions must have the same dimension"
         mu1, std1 = self.means_stds(**context)
         mu2, std2 = other.means_stds(**context)
@@ -456,17 +484,17 @@ class GaussianBasis(SeparableBasis, NonnegativeBasis):
         log_val = GaussianGram.log_gram((mu1, mu1, mu2, mu2), (std1, std1, std2, std2), lows=lows_b, highs=highs_b)
         return log_val if return_log else torch.exp(log_val)
 
-    def marginal(self, marginal_dims: tuple[int, ...]) -> "GaussianBasis":
+    def marginal(self, marginal_dims: tuple[int, ...]) -> "SeparableGaussianBasis":
         dims = tuple(marginal_dims)
         assert all(0 <= i < self.dim() for i in dims), "marginal_dims must be in [0, d)"
         mu, std = self.means_stds()
-        return GaussianBasis(
-            mean_params=mu[:, dims, :],
-            std_params=std[:, dims, :],
-            coeffs=self.coeffs(),
+        return SeparableGaussianBasis(
+            mean_params=FixedParameters(mu[:, dims, :]),
+            std_params=FixedParameters(std[:, dims, :]),
+            coeffs=FixedParameters(Basis._coeff_tensor(self.coeffs())),
         )
 
-    def product_basis(self, other_basis_factors: list["Basis"]) -> "GaussianBasis":
+    def product_basis(self, other_basis_factors: list["Basis"]) -> "SeparableGaussianBasis":
         pass # TODO
         """
         Cartesian product of factor bases along the flattened product index.
@@ -477,9 +505,9 @@ class GaussianBasis(SeparableBasis, NonnegativeBasis):
         are stored on the returned basis as ``coeffs`` (including the all-ones case when the
         prefactor is trivial).
         """
-        factors: list[GaussianBasis] = [self]
+        factors: list[SeparableGaussianBasis] = [self]
         for other in other_basis_factors:
-            assert isinstance(other, GaussianBasis), "all factors must be GaussianBasis"
+            assert isinstance(other, SeparableGaussianBasis), "all factors must be SeparableGaussianBasis"
             assert other.dim() == self.dim(), "Basis functions must have the same dimension"
             factors.append(other)
 
@@ -543,13 +571,278 @@ class GaussianBasis(SeparableBasis, NonnegativeBasis):
             coeff_prod = coeff_prod * c_k.reshape(view_shape)
         coeffs_new = (coeff_prod * torch.exp(log_const_flat.reshape(n_per_factor))).reshape(n_total)
 
-        return GaussianBasis(
+        return SeparableGaussianBasis(
             params=(
                 TrainableParameters.from_values(mu_flat, trainable=False),
                 self._params[1].with_fixed_values(sigma_flat),
             ),
             coeffs=PositiveParameters.from_values(coeffs_new, trainable=False),
         )
+
+
+class GaussianBasis(Basis, NonnegativeBasis):
+    """Full-covariance Gaussian PDF basis with nonnegative coefficient amplitudes.
+
+    mean_params:       Parameters returning (batch, n_basis, dim)
+    covariance_params: Parameters returning (batch, n_basis, dim, dim) SPD matrices
+    coeffs:            Parameters returning (batch, n_basis) or (n_basis,) for batch=1
+
+    Basis function i equals coeffs[..., i] * N(x | mean_i, covariance_i).
+    Coefficients and Gaussian parameters are kept as Parameters providers, so
+    expressions computed from trainable inputs retain their computation graphs.
+    """
+
+    def __init__(self, mean_params: Parameters, covariance_params: Parameters,
+                 coeffs: Parameters = None):
+        if not isinstance(mean_params, Parameters) or not isinstance(covariance_params, Parameters):
+            raise TypeError("mean_params and covariance_params must be Parameters")
+        mean, covariance = mean_params(), covariance_params()
+        if mean.ndim != 3:
+            raise ValueError("mean_params() must have shape (batch, n_basis, dim)")
+        batch, n_basis, dim = mean.shape
+        if covariance.shape != (batch, n_basis, dim, dim):
+            raise ValueError("covariance_params() must have shape (batch, n_basis, dim, dim)")
+        super().__init__(dim=dim, batch_size=batch, n_basis=n_basis,
+                         params=(mean_params, covariance_params), coeffs=coeffs)
+
+    def means_covariances(self, **context: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        mean = self._params[0](**context)
+        covariance = self._params[1](**context)
+        if hasattr(covariance, "to_dense"):
+            covariance = covariance.to_dense()
+        return mean, covariance
+
+    def _gaussian_parameters(self, **context: torch.Tensor):
+        mean, covariance = self.means_covariances(**context)
+        coeffs = Basis._coeff_tensor(self.coeffs(**context))
+        if coeffs.ndim == 1:
+            coeffs = coeffs.unsqueeze(0)
+        return mean, covariance, coeffs
+
+    @staticmethod
+    def _extract(other: Basis, **context: torch.Tensor):
+        """Return aligned (batch, n_basis, dim), (batch, n_basis, dim, dim), amplitudes."""
+        if isinstance(other, GaussianBasis):
+            return other._gaussian_parameters(**context)
+        if isinstance(other, SeparableGaussianBasis):
+            mean, std = other.means_stds(**context)
+            covariance = torch.diag_embed(std.transpose(-1, -2).square())
+            coeffs = Basis._coeff_tensor(other.coeffs(**context))
+            if coeffs.ndim == 1:
+                coeffs = coeffs.unsqueeze(0)
+            return mean.transpose(-1, -2), covariance, coeffs
+        raise TypeError("expected GaussianBasis or SeparableGaussianBasis")
+
+    def forward(self, y: torch.Tensor, **context: torch.Tensor) -> torch.Tensor:
+        mean, covariance, coeffs = self._gaussian_parameters(**context)
+        if y.ndim != 2 or y.shape[-1] != self.dim():
+            raise ValueError(f"y must have shape (n_data, {self.dim()})")
+        if mean.shape[0] not in (1, y.shape[0]):
+            raise ValueError("basis batch must be 1 or equal to y's leading batch")
+        delta = y[:, None, :] - mean
+        chol = torch.linalg.cholesky(covariance)
+        solve = torch.cholesky_solve(delta[..., None], chol).squeeze(-1)
+        log_pdf = -0.5 * (
+            self.dim() * math.log(2 * math.pi)
+            + 2 * torch.log(torch.diagonal(chol, dim1=-2, dim2=-1)).sum(-1)
+            + (delta * solve).sum(-1)
+        )
+        return log_pdf.exp() * coeffs
+
+    def supremum_bound(self, **context: torch.Tensor) -> torch.Tensor:
+        """Exact per-component Gaussian maxima, shape (batch, n_basis)."""
+        _, covariance, coeffs = self._gaussian_parameters(**context)
+        chol = torch.linalg.cholesky(covariance)
+        log_peak = -0.5 * self.dim() * math.log(2 * math.pi) - (
+            torch.log(torch.diagonal(chol, dim1=-2, dim2=-1)).sum(-1)
+        )
+        return log_peak.exp() * coeffs
+
+    def Omega1(self, domain: Hyperrectangle = None, **context: torch.Tensor):
+        if domain is not None:
+            raise NotImplementedError("Box integrals of full-covariance Gaussians require a multivariate normal CDF")
+        return Basis._coeff_tensor(self.coeffs(**context))
+
+    @staticmethod
+    def _gram_integral(bases: tuple[Basis, ...], **context: torch.Tensor) -> torch.Tensor:
+        """Delegate Gaussian product integration to FullGaussianGram."""
+        if any(b.dim() != bases[0].dim() for b in bases):
+            raise ValueError("all Gaussian bases must have the same dimension")
+        return FullGaussianGram.gram(
+            *(GaussianBasis._extract(b, **context) for b in bases)
+        )
+
+    def Omega2(self, other: Basis, domain: Hyperrectangle = None, **context: torch.Tensor):
+        if domain is not None:
+            raise NotImplementedError("Box integrals of full-covariance Gaussians are not implemented")
+        return DenseMatrix(self._gram_integral((self, other), **context))
+
+    def Omega3(self, other1: Basis, other2: Basis, domain: Hyperrectangle = None,
+               **context: torch.Tensor):
+        if domain is not None:
+            raise NotImplementedError("Box integrals of full-covariance Gaussians are not implemented")
+        return self._gram_integral((self, other1, other2), **context)
+
+    def Omega22(self, other: Basis, domain: Hyperrectangle = None, **context: torch.Tensor):
+        if domain is not None:
+            raise NotImplementedError("Box integrals of full-covariance Gaussians are not implemented")
+        return DenseMatrix(self._gram_integral((self, self, other, other), **context))
+
+    def marginal(self, marginal_dims: tuple[int, ...]) -> "GaussianBasis":
+        dims = tuple(marginal_dims)
+        if not dims or len(set(dims)) != len(dims) or any(i < 0 or i >= self.dim() for i in dims):
+            raise ValueError("marginal_dims must contain unique indices in [0, dim)")
+        mean, covariance, coeffs = self._gaussian_parameters()
+        return GaussianBasis(
+            FixedParameters(mean[..., list(dims)]),
+            FixedParameters(covariance[..., list(dims), :][..., :, list(dims)]),
+            FixedParameters(coeffs),
+        )
+
+    def propagate_through(self, joint: "Gaussian", **context: torch.Tensor) -> "GaussianBasis":
+        r"""Return eta_i(x) = integral joint(x,y) * self_i(y) dy.
+
+        ``joint`` is a normalized full Gaussian on [x,y], with both x and y
+        of dimension ``self.dim()``. It exposes mean and cov, as in
+        ``rational_factor.models.distributions.Gaussian``. A PyTorch Gaussian
+        with ``covariance_matrix`` instead of ``cov`` also works.
+
+        Each resulting basis function is exactly a full-covariance Gaussian PDF
+        multiplied by its Gaussian evidence coefficient. All outputs preserve
+        gradients from both the input basis and the joint Gaussian.
+        """
+        if not hasattr(joint, "mean"):
+            raise TypeError("joint must expose a mean tensor")
+        joint_mean = joint.mean
+        if callable(joint_mean):
+            joint_mean = joint_mean()
+        if hasattr(joint, "cov"):
+            joint_cov = joint.cov
+        elif hasattr(joint, "covariance_matrix"):
+            joint_cov = joint.covariance_matrix
+        else:
+            raise TypeError("joint must expose cov or covariance_matrix")
+        if callable(joint_cov):
+            joint_cov = joint_cov()
+        d = self.dim()
+        if joint_mean.ndim == 1:
+            joint_mean = joint_mean.unsqueeze(0)
+        if joint_cov.ndim == 2:
+            joint_cov = joint_cov.unsqueeze(0)
+        if joint_mean.ndim != 2 or joint_mean.shape[-1] != 2 * d:
+            raise ValueError(f"joint.mean must have shape (batch, {2*d})")
+        if joint_cov.ndim != 3 or joint_cov.shape[-2:] != (2*d, 2*d):
+            raise ValueError(f"joint.cov must have shape (batch, {2*d}, {2*d})")
+
+        basis_mean, basis_cov, coeffs = self._gaussian_parameters(**context)
+        batch = torch.broadcast_shapes(
+            (basis_mean.shape[0],), (joint_mean.shape[0],), (joint_cov.shape[0],)
+        )[0]
+        joint_mean = joint_mean.expand(batch, -1)
+        joint_cov = joint_cov.expand(batch, -1, -1)
+        basis_mean = basis_mean.expand(batch, -1, -1)
+        basis_cov = basis_cov.expand(batch, -1, -1, -1)
+        coeffs = coeffs.expand(batch, -1)
+        mx, my = joint_mean[:, :d], joint_mean[:, d:]
+        sxx = joint_cov[:, :d, :d]
+        sxy = joint_cov[:, :d, d:]
+        syx = joint_cov[:, d:, :d]
+        syy = joint_cov[:, d:, d:]
+
+        innovation = syy[:, None, :, :] + basis_cov
+        chol = torch.linalg.cholesky(innovation)
+        delta = basis_mean - my[:, None, :]
+        inv_delta = torch.cholesky_solve(delta[..., None], chol).squeeze(-1)
+        inv_syx = torch.cholesky_solve(
+            syx[:, None].expand(batch, basis_mean.shape[1], d, d), chol
+        )
+        eta_mean = mx[:, None, :] + torch.matmul(
+            sxy[:, None], inv_delta[..., None]
+        ).squeeze(-1)
+        eta_cov = sxx[:, None] - torch.matmul(sxy[:, None], inv_syx)
+        eta_cov = (eta_cov + eta_cov.transpose(-1, -2)) * 0.5
+        log_evidence = -0.5 * (
+            d * math.log(2 * math.pi)
+            + 2 * torch.log(torch.diagonal(chol, dim1=-2, dim2=-1)).sum(-1)
+            + (delta * inv_delta).sum(-1)
+        )
+        eta_coeffs = coeffs * log_evidence.exp()
+        return GaussianBasis(
+            FixedParameters(eta_mean),
+            FixedParameters(eta_cov),
+            FixedParameters(eta_coeffs),
+        )
+
+    def domination_bounds(self, denominator: "GaussianBasis", **context: torch.Tensor) -> torch.Tensor:
+        r"""Exact L_i = inf_{x in R^dim} self_i(x) / denominator_i(x).
+
+        Output has shape (batch, n_basis), including coefficient amplitudes.
+        Return zero if the log-ratio is unbounded below, and +inf if a
+        denominator has zero amplitude and its numerator is positive.
+        """
+        if not isinstance(denominator, GaussianBasis):
+            raise TypeError("denominator must be GaussianBasis")
+        if self.dim() != denominator.dim() or self.n_basis_functions() != denominator.n_basis_functions():
+            raise ValueError("both Gaussian bases must have matching dimension and basis count")
+        mu_a, cov_a, amp_a = self._gaussian_parameters(**context)
+        mu_b, cov_b, amp_b = denominator._gaussian_parameters(**context)
+        batch = torch.broadcast_shapes((mu_a.shape[0],), (mu_b.shape[0],))[0]
+        mu_a, cov_a, amp_a = mu_a.expand(batch, -1, -1), cov_a.expand(batch, -1, -1, -1), amp_a.expand(batch, -1)
+        mu_b, cov_b, amp_b = mu_b.expand(batch, -1, -1), cov_b.expand(batch, -1, -1, -1), amp_b.expand(batch, -1)
+        if bool((amp_a < 0).any()) or bool((amp_b < 0).any()):
+            raise ValueError("Gaussian coefficients must be nonnegative")
+
+        chol_a = torch.linalg.cholesky(cov_a)
+        chol_b = torch.linalg.cholesky(cov_b)
+        pa = torch.cholesky_inverse(chol_a)
+        pb = torch.cholesky_inverse(chol_b)
+        ha = torch.matmul(pa, mu_a[..., None]).squeeze(-1)
+        hb = torch.matmul(pb, mu_b[..., None]).squeeze(-1)
+        H = pb - pa
+        H = 0.5 * (H + H.transpose(-1, -2))
+        b = ha - hb
+        c = (
+            torch.log(amp_a.clamp_min(torch.finfo(amp_a.dtype).tiny))
+            - torch.log(amp_b.clamp_min(torch.finfo(amp_b.dtype).tiny))
+            + torch.log(torch.diagonal(chol_b, dim1=-2, dim2=-1)).sum(-1)
+            - torch.log(torch.diagonal(chol_a, dim1=-2, dim2=-1)).sum(-1)
+            + 0.5 * ((mu_b * hb).sum(-1) - (mu_a * ha).sum(-1))
+        )
+
+        # Classify the quadratic using a detached eigendecomposition. Its
+        # eigenvectors are used only to construct a null-space projector; the
+        # actual minimizer uses a differentiable linear solve. This avoids the
+        # undefined eigenvector gradients of repeated/identical eigenvalues.
+        eig, vec = torch.linalg.eigh(H.detach())
+        eps = torch.finfo(H.dtype).eps
+        scale = torch.maximum(
+            torch.ones_like(eig[..., :1]),
+            torch.maximum(pa.detach().abs().amax(dim=(-2, -1)),
+                          pb.detach().abs().amax(dim=(-2, -1)))[..., None],
+        )
+        tol = 64 * eps * scale
+        null = eig.abs() <= tol
+        negative = (eig < -tol).any(-1)
+        null_vec = vec * null[..., None, :]
+        null_projector = null_vec @ vec.transpose(-1, -2)
+        null_component = (null_projector @ b[..., None]).squeeze(-1)
+        b_scale = torch.maximum(torch.ones_like(b[..., :1]), b.detach().norm(dim=-1, keepdim=True))
+        bad_null = (null_component.abs() > 64 * eps * b_scale).any(-1)
+        feasible = ~negative & ~bad_null
+
+        # H + P_null is SPD whenever H is PSD: it acts like H on the range
+        # and like the identity on its nullspace, yielding the exact
+        # pseudoinverse quadratic after projecting b onto Range(H).
+        safe_h = H + null_projector
+        eye = torch.eye(self.dim(), dtype=H.dtype, device=H.device)
+        safe_h = torch.where(feasible[..., None, None], safe_h, eye)
+        safe_b = torch.where(feasible[..., None], b - null_component, torch.zeros_like(b))
+        minimizer = torch.linalg.solve(safe_h, safe_b[..., None]).squeeze(-1)
+        quadratic = (safe_b * minimizer).sum(-1)
+        bound = torch.where(feasible, (c - 0.5 * quadratic).exp(), torch.zeros_like(c))
+        bound = torch.where(amp_b == 0, torch.full_like(bound, math.inf), bound)
+        bound = torch.where((amp_a == 0) & (amp_b > 0), torch.zeros_like(bound), bound)
+        return bound
 
 
 class BetaBasis(SeparableBasis, NonnegativeBasis):

@@ -4,7 +4,7 @@ import matplotlib.pyplot as plt
 import torch
 from torch.utils.data import DataLoader, TensorDataset
 
-from rational_factor.models.basis_functions import GaussianBasis
+from rational_factor.models.basis_functions import SeparableGaussianBasis
 from rational_factor.models.factor_forms import QuadraticFF
 from rational_factor.models.mdp import NeuralActionQRFF
 from rational_factor.models.parameters import (
@@ -228,7 +228,7 @@ if __name__ == "__main__":
     phi_means, phi_stds = init_gaussian_basis_params_gmm(
         x_k, dim, n_basis, epsilon=gaussian_std_epsilon, device=device, dtype=dtype,
     )
-    phi = GaussianBasis(mean_params=phi_means, std_params=phi_stds, coeffs=None)
+    phi = SeparableGaussianBasis(mean_params=phi_means, std_params=phi_stds, coeffs=None)
 
     mlp_kw = dict(
         in_features=action_features,
@@ -242,7 +242,7 @@ if __name__ == "__main__":
     )
     psi_means = NeuralParameters(**mlp_kw, positive=False)
     psi_stds = NeuralParameters(**mlp_kw, positive=True)
-    psi = GaussianBasis(mean_params=psi_means, std_params=psi_stds, coeffs=None)
+    psi = SeparableGaussianBasis(mean_params=psi_means, std_params=psi_stds, coeffs=None)
 
     LA = TrainableParameters.random_init(
         shape=(1, n_basis, n_basis), mean=0.0, std=0.1
@@ -321,7 +321,7 @@ if __name__ == "__main__":
     psi0_means, psi0_stds = init_gaussian_basis_params_gmm(
         x0, dim, n_basis, epsilon=gaussian_std_epsilon, device=device, dtype=dtype,
     )
-    psi0 = GaussianBasis(mean_params=psi0_means, std_params=psi0_stds, coeffs=None)
+    psi0 = SeparableGaussianBasis(mean_params=psi0_means, std_params=psi0_stds, coeffs=None)
     LV = TrainableParameters.random_init(
         shape=(1, n_basis, n_basis), mean=0.0, std=0.1
     ).to(device=device, dtype=dtype)

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import torch
 
-from rational_factor.models.basis_functions import GaussianBasis
+from rational_factor.models.basis_functions import SeparableGaussianBasis
 from rational_factor.models.factor_forms import LinearRFF
 from rational_factor.models.parameters import (
     PositiveParameters,
@@ -106,8 +106,8 @@ def main() -> None:
     means = TrainableParameters.random_init(basis_shape)
     stds = PositiveParameters.set_init(basis_shape, 1.0)
     coeffs = PositiveParameters.set_init((1, N), 1.0)
-    g = GaussianBasis(means, stds, coeffs=coeffs)
-    psi = GaussianBasis(TrainableParameters.random_init(basis_shape), PositiveParameters.set_init(basis_shape, 1.0))
+    g = SeparableGaussianBasis(means, stds, coeffs=coeffs)
+    psi = SeparableGaussianBasis(TrainableParameters.random_init(basis_shape), PositiveParameters.set_init(basis_shape, 1.0))
 
     factor_shape = (1, n_factors, N)
     b_params = tuple(TrainableParameters.random_init(factor_shape, std=0.1) for _ in range(3))

@@ -18,7 +18,7 @@ import torch
 
 from rational_factor.models.basis_functions import (
     BetaBasis,
-    GaussianBasis,
+    SeparableGaussianBasis,
     QuadraticExpBasis,
     UnnormalizedBetaBasis,
 )
@@ -72,7 +72,7 @@ ERF_BOX = (-6.0, 6.0)
 # ---------------------------------------------------------------------------
 
 SeparableBasisType = (
-    Type[QuadraticExpBasis] | Type[UnnormalizedBetaBasis] | Type[GaussianBasis] | Type[BetaBasis]
+    Type[QuadraticExpBasis] | Type[UnnormalizedBetaBasis] | Type[SeparableGaussianBasis] | Type[BetaBasis]
 )
 ModelType = LinearFF | Linear2FF | QuadraticFF
 
@@ -80,7 +80,7 @@ _BASIS_REGISTRY: dict[str, tuple[SeparableBasisType, tuple[float, float]]] = {
     "quadratic_exp": (QuadraticExpBasis, (-10.0, 10.0)),
     # Use near-full support to match analytic Beta integrals in basis marginal/Omega ops.
     "unnormalized_beta": (UnnormalizedBetaBasis, (1e-6, 1.0 - 1e-6)),
-    "gaussian": (GaussianBasis, (-12.0, 12.0)),
+    "gaussian": (SeparableGaussianBasis, (-12.0, 12.0)),
     "beta": (BetaBasis, (1e-6, 1.0 - 1e-6)),
 }
 

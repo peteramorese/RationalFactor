@@ -5,7 +5,7 @@ import matplotlib.pyplot as plt
 import torch
 from torch.utils.data import DataLoader, TensorDataset
 
-from rational_factor.models.basis_functions import GaussianBasis
+from rational_factor.models.basis_functions import SeparableGaussianBasis
 from rational_factor.models.factor_forms import LinearRFF, LinearFF
 from rational_factor.models.kde import GaussianKDE
 from rational_factor.models.parameters import (
@@ -727,8 +727,8 @@ if __name__ == "__main__":
     psi_stds = PositiveParameters.from_values(
         torch.full((1, dim, n_basis), std_init + 0.1, device=device)
     ).to(device)
-    phi_basis = GaussianBasis(phi_means, phi_stds, coeffs=None)
-    psi_basis = GaussianBasis(psi_means, psi_stds, coeffs=None)
+    phi_basis = SeparableGaussianBasis(phi_means, phi_stds, coeffs=None)
+    psi_basis = SeparableGaussianBasis(psi_means, psi_stds, coeffs=None)
 
     embedding = torch.nn.Embedding(n_gp_layers, embedding_dim).to(device)
     tf = Transforms.make_transform(

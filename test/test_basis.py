@@ -14,7 +14,7 @@ import rational_factor.models.loss as loss
 import rational_factor.models.train as train
 import rational_factor.systems.truth_models as truth_models
 import rational_factor.tools.propagate as propagate
-from rational_factor.models.basis_functions import BetaBasis, GaussianBasis, QuadraticExpBasis
+from rational_factor.models.basis_functions import BetaBasis, SeparableGaussianBasis, QuadraticExpBasis
 from rational_factor.models.factor_forms import LinearFF, LinearRFF
 from rational_factor.systems.base import create_transition_data_matrix, sample_trajectories
 from rational_factor.tools.analysis import check_pdf_valid
@@ -48,7 +48,7 @@ QUADRATIC_EXP_OFFSETS = (0.0, 0.5)  # raw_a, b; len must be 2 for QuadraticExpBa
 def _make_basis(name: str, d: int, n_basis: int):
     if name == "gaussian":
         offsets = torch.tensor(GAUSSIAN_OFFSETS)
-        return GaussianBasis.set_init(d, n_basis=n_basis, offsets=offsets)
+        return SeparableGaussianBasis.set_init(d, n_basis=n_basis, offsets=offsets)
     if name == "beta":
         offsets = torch.tensor(BETA_OFFSETS)
         return BetaBasis.set_init(d, n_basis=n_basis, offsets=offsets)

@@ -7,7 +7,7 @@ from torch.utils.data import DataLoader, TensorDataset
 import rational_factor.models.loss as loss
 import rational_factor.models.train as train
 import rational_factor.tools.propagate as propagate
-from rational_factor.models.basis_functions import GaussianBasis
+from rational_factor.models.basis_functions import SeparableGaussianBasis
 from rational_factor.models.composite_model import CompositeConditionalModel, CompositeDensityModel
 from normalizing_flow.transforms import Transforms
 from rational_factor.models.factor_forms import LinearFF, LinearRFF
@@ -110,21 +110,21 @@ def main() -> None:
         x0_val_dataloader = DataLoader(x0_val_dataset, batch_size=batch_size, shuffle=True, pin_memory=use_gpu)
         xp_val_dataloader = DataLoader(xp_val_dataset, batch_size=batch_size, shuffle=True, pin_memory=use_gpu)
 
-        phi_basis = GaussianBasis.random_init(
+        phi_basis = SeparableGaussianBasis.random_init(
             system.dim(),
             n_basis=n_basis,
             offsets=torch.tensor([0.0, 20.0], device=device),
             variance=30.0,
             min_std=1e-4,
         ).to(device)
-        psi_basis = GaussianBasis.random_init(
+        psi_basis = SeparableGaussianBasis.random_init(
             system.dim(),
             n_basis=n_basis,
             offsets=torch.tensor([0.0, 20.0], device=device),
             variance=30.0,
             min_std=1e-4,
         ).to(device)
-        psi0_basis = GaussianBasis.random_init(
+        psi0_basis = SeparableGaussianBasis.random_init(
             system.dim(),
             n_basis=n_basis,
             offsets=torch.tensor([0.0, 20.0], device=device),

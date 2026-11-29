@@ -10,7 +10,7 @@ import torch
 import torch.nn.functional as F
 
 from normalizing_flow.vp_flow import ConditionalUnitBoxVolumePreservingFlow
-from rational_factor.models.basis_functions import Basis, SeparableBasis, BetaBasis, GaussianBasis
+from rational_factor.models.basis_functions import Basis, SeparableBasis, BetaBasis, SeparableGaussianBasis
 from rational_factor.models.density_model import ConditionalDensityModel
 from nflows.transforms.base import Transform
 from rational_factor.models.parameters import Parameters
@@ -145,7 +145,7 @@ class VolumePreservingPairBasis(torch.nn.Module, MutualPairBasis):
 
     def __init__(
         self,
-        base: BetaBasis | GaussianBasis,
+        base: BetaBasis | SeparableGaussianBasis,
         splitter: torch.nn.Module,
         embedding: torch.nn.Embedding,
         flow: ConditionalUnitBoxVolumePreservingFlow | None = None,

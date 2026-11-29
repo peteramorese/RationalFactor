@@ -253,6 +253,54 @@ class DenseMatrixParameters(Parameters):
         return False
 
 
+class PSDMatrixParameters(Parameters):
+    """Positive-(semi)definite matrix built from an unconstrained factor.
+
+    ``factor`` is a Parameters provider returning ``(..., n, n)``. The output
+    is ``L @ L.transpose(-1, -2) + jitter * I``, returned as a DenseMatrix.
+    The default positive jitter makes the output strictly positive definite,
+    as required by a nonsingular multivariate Gaussian. The factor is read on
+    every call; its gradients and any context dependence are preserved.
+    """
+
+    def __init__(self, factor: Parameters, jitter: float = 1e-6):
+        if not isinstance(factor, Parameters):
+            raise TypeError("factor must be a Parameters provider")
+        shape = tuple(factor.shape())
+        if len(shape) < 2 or shape[-1] != shape[-2]:
+            raise ValueError(f"factor must have shape (..., n, n), got {shape}")
+        if jitter < 0:
+            raise ValueError("jitter must be nonnegative")
+        super().__init__(shape=shape, batch_shape=factor.batch_shape())
+        self.factor = factor
+        self.jitter = float(jitter)
+
+    def __call__(self, **context) -> DenseMatrix:
+        factor = self.factor(**context)
+        if hasattr(factor, "to_dense"):
+            factor = factor.to_dense()
+        if factor.shape[-2:] != self.shape()[-2:]:
+            raise ValueError(
+                f"factor returned trailing shape {tuple(factor.shape[-2:])}, "
+                f"expected {self.shape()[-2:]}"
+            )
+        covariance = factor @ factor.transpose(-1, -2)
+        if self.jitter:
+            covariance = covariance + self.jitter * torch.eye(
+                covariance.shape[-1], dtype=covariance.dtype, device=covariance.device
+            )
+        return DenseMatrix(covariance)
+
+    def is_trainable(self) -> bool:
+        return self.factor.is_trainable()
+
+    def is_module(self) -> bool:
+        return False
+
+    def parameter_modules(self) -> list[torch.nn.Module]:
+        return self.factor.parameter_modules()
+
+
 class RowStochasticMatrixParameters(Parameters):
     pass
 

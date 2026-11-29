@@ -7,7 +7,7 @@ from pathlib import Path
 import torch
 from torch.utils.data import DataLoader, TensorDataset
 
-from rational_factor.models.basis_functions import GaussianBasis
+from rational_factor.models.basis_functions import SeparableGaussianBasis
 from rational_factor.tools.misc import init_gaussian_basis_params_gmm
 from rational_factor.models.tt.tt_basis import TTBasis
 from rational_factor.models.tt.tt_parameters import TTVectorParameters, KroneckerPlusLowRankFactorizationMPOParameters
@@ -34,7 +34,7 @@ def _new_gaussian_basis(
         random_state=gmm_seed, epsilon=bandwidth_floor,
         dtype=dtype, device=device,
     )
-    return TTBasis(GaussianBasis(mean_params=means, std_params=stds)), (means, stds)
+    return TTBasis(SeparableGaussianBasis(mean_params=means, std_params=stds)), (means, stds)
 
 def build_transition_model(x_k: torch.Tensor, x_kp1: torch.Tensor, d: int, *, n_local: int, latent_rank: int,
                            mpo_rank: int, dtype: torch.dtype, device: torch.device,

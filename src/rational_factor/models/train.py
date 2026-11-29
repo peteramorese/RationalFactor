@@ -736,7 +736,7 @@ def fit_gaussian_lf_em(
     """
     from sklearn.mixture import GaussianMixture
 
-    from .basis_functions import GaussianBasis
+    from .basis_functions import SeparableGaussianBasis
     from .factor_forms import LinearForm
     from .parameters import FixedParameters, PositiveParameters
 
@@ -755,7 +755,7 @@ def fit_gaussian_lf_em(
     means = torch.as_tensor(mixture.means_, dtype=z.dtype, device=z.device).T[None]
     stds = torch.as_tensor(mixture.covariances_, dtype=z.dtype, device=z.device).sqrt().T[None]
     weights = torch.as_tensor(mixture.weights_, dtype=z.dtype, device=z.device)[None]
-    basis = GaussianBasis(
+    basis = SeparableGaussianBasis(
         mean_params=FixedParameters(means),
         std_params=PositiveParameters.from_values(stds, trainable=False),
         coeffs=PositiveParameters.from_values(weights, trainable=False),

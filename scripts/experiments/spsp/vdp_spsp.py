@@ -4,7 +4,7 @@ from rational_factor.tools.analysis import avg_log_likelihood, check_pdf_valid, 
 from torch.utils.data import DataLoader, TensorDataset
 import numpy as np
 from pathlib import Path
-from rational_factor.models.basis_functions import GaussianBasis
+from rational_factor.models.basis_functions import SeparableGaussianBasis
 from rational_factor.models.sum_prod_basis import SumProdBasis
 from rational_factor.models.factor_forms import QuadraticRFF, QuadraticFF, LinearRFF, LinearFF
 import rational_factor.models.train as train
@@ -79,9 +79,9 @@ if __name__ == "__main__":
     P = DenseMatrixFactorization(P_params)
 
     # Create basis functions
-    phi_leaf_basis = GaussianBasis(phi_means, phi_stds)
-    psi_leaf_basis = GaussianBasis(psi_means, psi_stds)
-    psi0_leaf_basis = GaussianBasis(psi0_means, psi0_stds)
+    phi_leaf_basis = SeparableGaussianBasis(phi_means, phi_stds)
+    psi_leaf_basis = SeparableGaussianBasis(psi_means, psi_stds)
+    psi0_leaf_basis = SeparableGaussianBasis(psi0_means, psi0_stds)
 
     g_basis = SumProdBasis(n_output_basis, phi_leaf_basis, phi_matrix_coeffs, coeffs=g_coeffs)
     psi_basis = SumProdBasis(n_output_basis, psi_leaf_basis, psi_matrix_coeffs)

@@ -4,7 +4,7 @@ import numpy as np
 import argparse
 from rational_factor.systems.base import simulate, SystemObservationDistribution, SystemTransitionDistribution
 from rational_factor.systems.problems import PARTIALLY_OBSERVABLE_PROBLEMS
-from rational_factor.models.basis_functions import GaussianBasis
+from rational_factor.models.basis_functions import SeparableGaussianBasis
 from rational_factor.models.factor_forms import LinearRF, LinearR2FF, Linear2FF, LinearFF, LinearRFF
 import rational_factor.models.train as train
 import rational_factor.models.loss as loss
@@ -347,8 +347,8 @@ if __name__ == "__main__":
     psi_marginal = tran_gmm_lf.marginal(marginal_dims=range(system.dim(), 2 * system.dim()))
     psi_means, psi_stds = psi_marginal.w.means_stds()
 
-    phi_basis = GaussianBasis.from_means_stds(phi_means, phi_stds, trainable=True).to(device)
-    psi_basis = GaussianBasis.from_means_stds(psi_means, psi_stds, trainable=True).to(device)
+    phi_basis = SeparableGaussianBasis.from_means_stds(phi_means, phi_stds, trainable=True).to(device)
+    psi_basis = SeparableGaussianBasis.from_means_stds(psi_means, psi_stds, trainable=True).to(device)
 
     # Observation model basis functions (fit to p(y, o))
     yo_joint_data = torch.cat([xo_data, o_data], dim=1)
@@ -360,8 +360,8 @@ if __name__ == "__main__":
     zeta_marginal = obs_gmm_lf.marginal(marginal_dims=range(system.dim(), system.dim() + system.observation_dim()))
     zeta_means, zeta_stds = zeta_marginal.w.means_stds()
 
-    xi_basis = GaussianBasis.from_means_stds(xi_means, xi_stds, trainable=True).to(device)
-    zeta_basis = GaussianBasis.from_means_stds(zeta_means, zeta_stds, trainable=True).to(device)
+    xi_basis = SeparableGaussianBasis.from_means_stds(xi_means, xi_stds, trainable=True).to(device)
+    zeta_basis = SeparableGaussianBasis.from_means_stds(zeta_means, zeta_stds, trainable=True).to(device)
 
     # Stage 1: pretrain transition as a LinearRFF with the domain transformation
     if use_dtf:
@@ -520,9 +520,9 @@ if __name__ == "__main__":
         weights = init_gmm_lf.w.get_coeffs()
         psi0_means, psi0_stds = init_gmm_lf.w.means_stds()
 
-        psi0_basis = GaussianBasis.from_means_stds(psi0_means, psi0_stds, trainable=True).to(device)
+        psi0_basis = SeparableGaussianBasis.from_means_stds(psi0_means, psi0_stds, trainable=True).to(device)
     else:
-        psi0_basis = GaussianBasis.random_init(
+        psi0_basis = SeparableGaussianBasis.random_init(
             system.dim(),
             n_basis=n_basis,
             offsets=torch.tensor([0.0, 20.0], device=device),

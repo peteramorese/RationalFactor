@@ -155,14 +155,14 @@ def init_gaussian_basis_params_gmm(
     Fit one ``n_local``-component, ``d``-dimensional diagonal-covariance GMM
     (as in ``train.fit_gaussian_lf_em``) and extract its component means and
     marginal standard deviations into tensors of shape ``(1, d, n_local)``.
-    These are suitable for ``GaussianBasis`` and for the local primitive basis
+    These are suitable for ``SeparableGaussianBasis`` and for the local primitive basis
     of a ``TTBasis``; the full tensor-product basis is never constructed.
 
     Returns
     -------
     (TrainableParameters, PositiveParameters)
         Separate *trainable* mean and std providers, ready to pass to
-        ``GaussianBasis(mean_params=..., std_params=...)``.
+        ``SeparableGaussianBasis(mean_params=..., std_params=...)``.
 
     Notes
     -----
@@ -212,3 +212,68 @@ def init_gaussian_basis_params_gmm(
     mean_params = TrainableParameters.from_values(means, trainable=True)
     std_params = PositiveParameters.from_values(stds, trainable=True, epsilon=epsilon)
     return mean_params, std_params
+
+
+def init_full_gaussian_basis_params_gmm(
+    data: torch.Tensor,
+    d: int,
+    n_basis: int,
+    *,
+    reg_covar: float = 1e-5,
+    max_iter: int = 100,
+    random_state: int | None = 0,
+    jitter: float = 1e-6,
+    dtype: torch.dtype | None = None,
+    device: torch.device | str | None = None,
+):
+    r"""Initialize trainable full-covariance GaussianBasis parameters using full-GMM EM.
+
+    Fit one ``n_basis``-component, ``d``-dimensional full-covariance GMM and
+    extract its component means ``(1, n_basis, d)`` and Cholesky factors
+    ``(1, n_basis, d, d)`` wrapped in ``PSDMatrixParameters``.
+
+    Returns
+    -------
+    (TrainableParameters, PSDMatrixParameters)
+        Trainable mean and covariance providers ready to pass to
+        ``GaussianBasis(mean_params=..., covariance_params=...)``.
+    """
+    from sklearn.mixture import GaussianMixture
+    from rational_factor.models.parameters import TrainableParameters, PSDMatrixParameters
+
+    x = torch.as_tensor(data)
+    if x.ndim != 2 or not x.is_floating_point() or x.shape[1] != d:
+        raise ValueError(f"data must be a floating tensor of shape (N, {d})")
+    if not isinstance(d, int) or d < 1:
+        raise ValueError("d must be a positive integer")
+    if not isinstance(n_basis, int) or n_basis < 1:
+        raise ValueError("n_basis must be a positive integer")
+    if x.shape[0] < n_basis:
+        raise ValueError(f"GMM with {n_basis} components needs at least {n_basis} samples; got {x.shape[0]}")
+    if not bool(torch.isfinite(x).all()):
+        raise ValueError("data must contain only finite values")
+    if reg_covar < 0 or max_iter < 1 or jitter < 0:
+        raise ValueError("require reg_covar >= 0, max_iter >= 1, jitter >= 0")
+
+    out_dtype = x.dtype if dtype is None else dtype
+    out_device = x.device if device is None else torch.device(device)
+    mixture = GaussianMixture(
+        n_components=n_basis,
+        covariance_type="full",
+        reg_covar=reg_covar,
+        max_iter=max_iter,
+        random_state=random_state,
+        init_params="kmeans",
+    )
+    mixture.fit(x.detach().cpu().numpy())
+
+    means = torch.as_tensor(mixture.means_, dtype=out_dtype, device=out_device).contiguous().unsqueeze(0)
+    covs = torch.as_tensor(mixture.covariances_, dtype=out_dtype, device=out_device).contiguous()
+    covs = 0.5 * (covs + covs.transpose(-1, -2))
+    eye = torch.eye(d, dtype=out_dtype, device=out_device)
+    chol = torch.linalg.cholesky(covs + max(jitter, torch.finfo(out_dtype).eps) * eye).unsqueeze(0)
+
+    mean_params = TrainableParameters.from_values(means, trainable=True)
+    cov_factor = TrainableParameters.from_values(chol, trainable=True)
+    cov_params = PSDMatrixParameters(cov_factor, jitter=jitter)
+    return mean_params, cov_params

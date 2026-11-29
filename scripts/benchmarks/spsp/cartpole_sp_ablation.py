@@ -20,7 +20,7 @@ from torch.utils.data import DataLoader, TensorDataset
 import rational_factor.models.loss as loss
 import rational_factor.models.train as train
 import rational_factor.tools.propagate as propagate
-from rational_factor.models.basis_functions import GaussianBasis
+from rational_factor.models.basis_functions import SeparableGaussianBasis
 from rational_factor.models.factor_forms import LinearFF, LinearRFF
 from rational_factor.models.parameters import PositiveParameters, TrainableParameters, param_group_iter, DenseMatrixFactorization
 from rational_factor.models.sum_prod_basis import SumProdBasis
@@ -197,13 +197,13 @@ def main() -> None:
                 epsilon=1e-6,
             ).to(device)
             g_basis = SumProdBasis(
-                n_output_basis, GaussianBasis(phi_means, phi_stds), phi_matrix_coeffs, coeffs=g_coeffs
+                n_output_basis, SeparableGaussianBasis(phi_means, phi_stds), phi_matrix_coeffs, coeffs=g_coeffs
             )
             psi_basis = SumProdBasis(
-                n_output_basis, GaussianBasis(psi_means, psi_stds), psi_matrix_coeffs
+                n_output_basis, SeparableGaussianBasis(psi_means, psi_stds), psi_matrix_coeffs
             )
             h0_basis = SumProdBasis(
-                n_output_basis, GaussianBasis(psi0_means, psi0_stds), psi0_matrix_coeffs, coeffs=h0_coeffs
+                n_output_basis, SeparableGaussianBasis(psi0_means, psi0_stds), psi0_matrix_coeffs, coeffs=h0_coeffs
             )
             n_model_basis = n_output_basis
         else:
@@ -213,9 +213,9 @@ def main() -> None:
             h0_coeffs = PositiveParameters.random_init(
                 shape=(1, n_leaf_basis), mean=torch.tensor([1.0]), std=torch.tensor([1.0]), epsilon=1e-3
             ).to(device)
-            g_basis = GaussianBasis(phi_means, phi_stds, coeffs=g_coeffs)
-            psi_basis = GaussianBasis(psi_means, psi_stds)
-            h0_basis = GaussianBasis(psi0_means, psi0_stds, coeffs=h0_coeffs)
+            g_basis = SeparableGaussianBasis(phi_means, phi_stds, coeffs=g_coeffs)
+            psi_basis = SeparableGaussianBasis(psi_means, psi_stds)
+            h0_basis = SeparableGaussianBasis(psi0_means, psi0_stds, coeffs=h0_coeffs)
             n_model_basis = n_leaf_basis
 
         if sp_model:
