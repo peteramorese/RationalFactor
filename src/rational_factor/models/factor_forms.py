@@ -187,6 +187,188 @@ class LinearRFF(MarkovTransitionModel):
             renormalize_h=False, register_modules=False)
 
 
+class BeliefConditionedRFF(LinearRFF):
+    r"""Linear RFF with its input reference density supplied by a ``LinearFF``.
+
+    For ``belief(x) = g_in(x) h(x)``, with ``g_in = a_in.T @ phi_in``, use
+
+        K(y | x, belief) = g_out(y) / g_in(x) * phi_in(x).T @ Q @ psi(y)
+        g_out(y) = a.T @ phi(y)
+
+    The nonnegative matrix provider ``B`` supplies *unnormalized* mixing rows.
+    With ``m_j = integral g_out(y) psi_j(y) dy`` and ``s_i = sum_j B_ij``, set
+
+        Q_ij = a_in[i] * B_ij / (s_i * m_j).
+
+    Therefore ``Q @ m = a_in`` and each conditional is normalized. Both the
+    input reference density and input basis come from the supplied belief,
+    while ``a`` and ``phi`` belong exclusively to the output reference density.
+    ``B`` must have shape (n_output_reference_bases, n_output_psi_bases), and
+    each incoming belief must have the same number of input reference bases.
+    These bases may have entirely different parameters from the output bases.
+    """
+
+    def __init__(self, a: Parameters, phi: Basis, psi: Basis, B: Parameters,
+                 numerical_tolerance: float = 1e-20, register_modules: bool = True):
+        if not isinstance(phi, NonnegativeBasis) or not isinstance(psi, NonnegativeBasis):
+            raise TypeError("phi and psi must be nonnegative bases")
+        if phi.dim() != psi.dim():
+            raise ValueError("phi and psi must have the same dimension")
+        if not (callable(a) and hasattr(a, "parameter_modules")):
+            raise TypeError("a must be a Parameters-like provider")
+        if not (callable(B) and hasattr(B, "parameter_modules")):
+            raise TypeError("B must be a Parameters-like matrix provider")
+
+        a_shape = tuple(a().shape)
+        n_g = phi.n_basis_functions()
+        n_psi = psi.n_basis_functions()
+        batch = phi.batch_size()
+        if psi.batch_size() != batch:
+            raise ValueError("phi and psi must have the same parameter batch size")
+        if a_shape not in ((batch, n_g), (n_g,) if batch == 1 else ()):
+            raise ValueError(f"a has shape {a_shape}; expected ({batch}, {n_g})")
+        B_value = as_matrix(B())
+        B_shape = tuple(B_value.shape)
+        if B_shape not in ((batch, n_g, n_psi), (n_g, n_psi) if batch == 1 else ()):
+            raise ValueError(
+                f"B has shape {B_shape}; expected ({batch}, {n_g}, {n_psi})"
+            )
+
+        # Do not use LinearRFF.__init__: it requires an input basis at
+        # construction time and assumes a square transition matrix.
+        MarkovTransitionModel.__init__(self, phi.dim())
+        self.a, self.phi, self.psi, self.B = a, phi, psi, B
+        self.numerical_tolerance = numerical_tolerance
+        self._supports_set_complement = True
+
+        if register_modules:
+            param_modules, coeff_modules = Basis.get_deduplicated_module_list([phi, psi])
+            coeff_modules = list(coeff_modules)
+            seen = {id(module) for module in coeff_modules}
+            if getattr(a, "is_module", lambda: False)() and id(a) not in seen:
+                coeff_modules.append(a)
+                seen.add(id(a))
+            for module in a.parameter_modules():
+                if id(module) not in seen:
+                    coeff_modules.append(module)
+                    seen.add(id(module))
+            self._param_modules = torch.nn.ModuleList(param_modules)
+            self._coeff_modules = torch.nn.ModuleList(coeff_modules)
+            self._matrix_param_modules = torch.nn.ModuleList(
+                dict.fromkeys(B.parameter_modules())
+            )
+
+    def _normalized_factors(self, belief: "LinearFF", **context):
+        if not isinstance(belief, LinearFF):
+            raise TypeError(
+                "BeliefConditionedRFF requires a LinearFF belief, got "
+                f"{type(belief).__name__}"
+            )
+        if belief.phi.dim() != self.features or belief.psi.dim() != self.features:
+            raise ValueError("belief and transition dimensions must match")
+        if not isinstance(belief.phi, NonnegativeBasis):
+            raise TypeError("the input reference basis must be nonnegative")
+        if belief.phi.n_basis_functions() != self.phi.n_basis_functions():
+            raise ValueError(
+                "the incoming belief's g basis must have "
+                f"{self.phi.n_basis_functions()} components to match B"
+            )
+        if belief.phi.batch_size() != self.phi.batch_size():
+            raise ValueError("belief and transition parameter batches must match")
+
+        a_in = as_vector(belief.a(), numerical_tolerance=self.numerical_tolerance)
+        a_out = as_vector(self.a(**context), numerical_tolerance=self.numerical_tolerance)
+        B = as_matrix(self.B(**context))
+        if bool((B.to_dense() < 0).any()):
+            raise ValueError("B must be nonnegative; use a positive or stochastic matrix provider")
+        if bool((a_in.to_dense() < 0).any()) or bool((a_out.to_dense() < 0).any()):
+            raise ValueError("both input and output a coefficients must be nonnegative")
+
+        q = as_vector(
+            as_matrix(self.psi.Omega2(self.phi, **context)).matvec(a_out),
+            numerical_tolerance=self.numerical_tolerance,
+        )
+        row_sum = as_vector(
+            B.matvec(torch.ones(
+                B.shape[-1], dtype=B.dtype, device=B.device
+            )), numerical_tolerance=self.numerical_tolerance,
+        )
+        if bool((q.to_dense() <= 0).any()):
+            raise ValueError("every output basis must have positive overlap with g_out")
+        if bool((row_sum.to_dense() <= 0).any()):
+            raise ValueError("every row of B must have positive total mass")
+        # Dividing by row_sum permits any nonnegative B, not only row-stochastic B.
+        # For a row-stochastic B this is the usual LinearRFF normalization.
+        # These denominators were checked to be positive, so divide exactly;
+        # adding numerical_tolerance would break normalization for tiny overlaps.
+        a_scaled = a_in.to_dense() / row_sum.to_dense()
+        return a_in, a_out, B, q, a_scaled
+
+    def forward(self, xp: torch.Tensor, *, conditioner: torch.Tensor,
+                belief: "LinearFF", **context: torch.Tensor):
+        # ConditionalDensityModel.forward assumes every context has a .shape;
+        # the belief is a DensityModel, so validate it separately.
+        if (xp.ndim != 2 or conditioner.ndim != 2
+                or xp.shape != conditioner.shape or xp.shape[1] != self.features):
+            raise ValueError("xp and conditioner must have matching shape (n_data, features)")
+        for name, value in context.items():
+            if value.shape[0] != xp.shape[0]:
+                raise ValueError(f"context {name!r} must match n_data")
+        return torch.exp(self.log_density(xp, conditioner=conditioner, belief=belief, **context))
+
+    def log_density(self, xp: torch.Tensor, *, conditioner: torch.Tensor,
+                    belief: "LinearFF", **context: torch.Tensor):
+        a_in, a_out, B, q, a_scaled = self._normalized_factors(belief, **context)
+        x = conditioner
+        tol = self.numerical_tolerance
+        phi_x = as_vector(belief.phi(x), numerical_tolerance=tol)
+        phi_xp = as_vector(self.phi(xp, **context), numerical_tolerance=tol)
+        psi_xp = as_vector(self.psi(xp, **context), numerical_tolerance=tol)
+        g_in = (a_in * phi_x).sum().clamp_min(0)
+        g_out = (a_out * phi_xp).sum().clamp_min(0)
+        f = (phi_x * (a_scaled * B.matvec(psi_xp.to_dense() / q.to_dense()))).sum().clamp_min(0)
+        eps = torch.finfo(g_in.dtype).tiny
+        return (torch.log(g_out + eps) + torch.log(f + eps) - torch.log(g_in + eps)).reshape(-1)
+
+    def _propagate_conditioned(self, belief: "LinearFF", domain: Hyperrectangle = None,
+                               **context: torch.Tensor):
+        _, _, B, q, a_scaled = self._normalized_factors(belief, **context)
+        tol = self.numerical_tolerance
+        c = as_vector(belief.c(), numerical_tolerance=tol)
+        if belief.is_auto_normalized():
+            c = belief.norm_constant() * c
+
+        gram = as_matrix(belief.psi.Omega2(belief.phi, domain=domain))
+        input_overlap = gram.rev_matvec(c)
+        cp = as_vector(B.rev_matvec(a_scaled * input_overlap),
+                       numerical_tolerance=tol).to_dense() / q.to_dense()
+        return cp
+
+    def _output_belief(self, belief: "LinearFF", cp: torch.Tensor) -> "LinearFF":
+        return LinearFF(
+            self.a, self.phi, FixedParameters(cp), self.psi,
+            numerical_tolerance=belief.numerical_tolerance,
+            renormalize_h=False, register_modules=False,
+        )
+
+    def propagate(self, belief: "LinearFF") -> "LinearFF":
+        return self._output_belief(belief, self._propagate_conditioned(belief))
+
+    def propagate_set(self, belief: "LinearFF", set: Hyperrectangle) -> "LinearFF":
+        cp = self._propagate_conditioned(belief, domain=set)
+        # Batched boxes represent a union (or an additive sum if they overlap),
+        # following LinearRFF.propagate_set's existing convention.
+        if torch.as_tensor(set.low).ndim == 2:
+            # A batch of boxes replaces the basis's singleton batch axis.
+            # Restore that axis after summing contributions from all boxes.
+            cp = cp.sum(dim=0, keepdim=True)
+        return self._output_belief(belief, cp)
+
+    def propagate_set_complement(self, belief: "LinearFF", set: Hyperrectangle) -> "LinearFF":
+        cp = self._propagate_conditioned(belief) - self.propagate_set(belief, set).c()
+        return self._output_belief(belief, cp)
+
+
 class GaussianResidualLRFF(LinearRFF):
     r"""Correlated Gaussian transport plus a normalized residual linear RFF.
 

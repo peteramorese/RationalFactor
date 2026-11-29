@@ -509,7 +509,7 @@ OPEN_LOOP_OBSERVABLE_PROBLEMS = {
         ),
         initial_state_sampler=make_mvnormal_state_sampler(
             mean=torch.tensor([0.0, 0.0, 0.0]),
-            covariance=torch.diag(torch.tensor([0.12, 0.12, 0.08]) ** 2),
+            covariance=torch.diag(torch.tensor([1.0, 1.0, 0.8]) ** 2),
         ),
         prev_state_sampler=make_uniform_state_sampler(
             low=torch.tensor([-6.0, -6.0, -3.141593]),
@@ -536,7 +536,7 @@ OPEN_LOOP_OBSERVABLE_PROBLEMS = {
         ),
         n_timesteps=15,
         n_trajectories_test=5000,
-        n_data_tran=10000,
+        n_data_tran=20000,
         n_data_init=1000,
         seed=42,
         numerical_tolerance=1e-10,
