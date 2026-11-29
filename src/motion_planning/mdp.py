@@ -30,9 +30,22 @@ class MarkovDecisionProcess(MarkovTransitionModel):
     def propagate(self, belief: DensityModel, action: torch.Tensor) -> DensityModel:
         """Return the next-step belief; iterate by calling this again."""
         raise NotImplementedError("propagate not implemented")
-    
+
+    def propagate_set(self, belief: DensityModel, action: torch.Tensor, set: Hyperrectangle) -> DensityModel:
+        raise NotImplementedError("propagate_set not implemented")
+
     def propagate_set_complement(self, belief: DensityModel, action: torch.Tensor, set: Hyperrectangle) -> DensityModel:
         raise NotImplementedError("propagate_set_complement not implemented")
+
+    def propagate_set_difference(
+        self,
+        belief: DensityModel,
+        action: torch.Tensor,
+        include: Hyperrectangle,
+        exclude: Hyperrectangle,
+    ) -> DensityModel:
+        """Propagate mass within ``include`` and outside ``exclude``."""
+        raise NotImplementedError("propagate_set_difference not implemented")
 
 
 def _batched_action(action: torch.Tensor, action_features: int) -> torch.Tensor:
@@ -192,12 +205,12 @@ class NeuralActionLRFF(MarkovDecisionProcess, LinearRFF):
             register_modules=False,
         )
 
-    def propagate_set_complement(
+    def propagate_set(
         self, belief: DensityModel, action: torch.Tensor, set: Hyperrectangle
     ) -> LinearFF:
         if not isinstance(belief, LinearFF):
             raise TypeError(
-                "NeuralActionLRFF.propagate_set_complement expects a LinearFF belief, got "
+                "NeuralActionLRFF.propagate_set expects a LinearFF belief, got "
                 f"{type(belief).__name__}"
             )
         action = _batched_action(action, self.action_features)
@@ -213,16 +226,11 @@ class NeuralActionLRFF(MarkovDecisionProcess, LinearRFF):
         # Omega2 between RFF bases used for normalization (at action)
         Omega2_normalization = as_matrix(self.psi.Omega2(self.phi, action=action))
 
-        # Omega2 between RFF input basis and belief basis for transition
-        Omega2_transition = as_matrix(belief.psi.Omega2(self.phi))
-
-        # Omega2 restricted to the obstacle set
+        # Omega2 restricted to the set
         Omega2_set_transition = as_matrix(belief.psi.Omega2(self.phi, domain=set))
 
-        full_prop_cp = self._propagate_c(B, Omega2_normalization, Omega2_transition, a, c)
         set_prop_cp = self._propagate_c(B, Omega2_normalization, Omega2_set_transition, a, c)
-
-        cp = full_prop_cp.to_dense() - set_prop_cp.to_dense().sum(dim=0)
+        cp = set_prop_cp.to_dense().sum(dim=0)
 
         psi_next = _basis_at_context(self.psi, action=action)
         return LinearFF(
@@ -230,6 +238,52 @@ class NeuralActionLRFF(MarkovDecisionProcess, LinearRFF):
             self.phi,
             FixedParameters(cp),
             psi_next,
+            numerical_tolerance=belief.numerical_tolerance,
+            renormalize_h=False,
+            register_modules=False,
+        )
+
+    def propagate_set_complement(
+        self, belief: DensityModel, action: torch.Tensor, set: Hyperrectangle
+    ) -> LinearFF:
+        if not isinstance(belief, LinearFF):
+            raise TypeError(
+                "NeuralActionLRFF.propagate_set_complement expects a LinearFF belief, got "
+                f"{type(belief).__name__}"
+            )
+        full_prop = self.propagate(belief, action)
+        set_prop = self.propagate_set(belief, action, set)
+        cp = full_prop.c() - set_prop.c()
+        return LinearFF(
+            self.a,
+            self.phi,
+            FixedParameters(cp),
+            full_prop.psi,
+            numerical_tolerance=belief.numerical_tolerance,
+            renormalize_h=False,
+            register_modules=False,
+        )
+
+    def propagate_set_difference(
+        self,
+        belief: DensityModel,
+        action: torch.Tensor,
+        include: Hyperrectangle,
+        exclude: Hyperrectangle,
+    ) -> LinearFF:
+        if not isinstance(belief, LinearFF):
+            raise TypeError(
+                "NeuralActionLRFF.propagate_set_difference expects a LinearFF belief, got "
+                f"{type(belief).__name__}"
+            )
+        include_prop = self.propagate_set(belief, action, include)
+        exclude_prop = self.propagate_set(belief, action, include.intersection(exclude))
+        cp = include_prop.c() - exclude_prop.c()
+        return LinearFF(
+            self.a,
+            self.phi,
+            FixedParameters(cp),
+            include_prop.psi,
             numerical_tolerance=belief.numerical_tolerance,
             renormalize_h=False,
             register_modules=False,
@@ -342,12 +396,12 @@ class NeuralActionQRFF(MarkovDecisionProcess, QuadraticRFF):
             register_modules=False,
         )
 
-    def propagate_set_complement(
+    def propagate_set(
         self, belief: DensityModel, action: torch.Tensor, set: Hyperrectangle
     ) -> QuadraticFF:
         if not isinstance(belief, QuadraticFF):
             raise TypeError(
-                "NeuralActionQRFF.propagate_set_complement expects QuadraticFF, got "
+                "NeuralActionQRFF.propagate_set expects QuadraticFF, got "
                 f"{type(belief).__name__}"
             )
         if belief.LA is not self.LA or belief.phi is not self.phi:
@@ -363,16 +417,11 @@ class NeuralActionQRFF(MarkovDecisionProcess, QuadraticRFF):
             Z = belief.norm_constant()
             V = DenseMatrix(V.to_dense() * Z[..., None, None])
 
-        # Omega22 between RFF input basis and belief basis for transition
-        Omega22_transition = as_matrix(self.phi.Omega22(belief.psi))
-
-        # Omega22 restricted to the obstacle set
+        # Omega22 restricted to the set
         Omega22_set_transition = as_matrix(self.phi.Omega22(belief.psi, domain=set))
 
-        full_prop_V = self._propagate_V(Q0, T, Omega22_transition, V)
         set_prop_V = self._propagate_V(Q0, T, Omega22_set_transition, V)
-
-        Vnext = full_prop_V.to_dense() - set_prop_V.to_dense().sum(dim=0)
+        Vnext = set_prop_V.to_dense().sum(dim=0)
 
         psi_next = _basis_at_context(self.psi, action=action)
         return QuadraticFF(
@@ -380,6 +429,64 @@ class NeuralActionQRFF(MarkovDecisionProcess, QuadraticRFF):
             self.phi,
             None,
             psi_next,
+            V_fixed=FixedParameters(Vnext),
+            numerical_tolerance=belief.numerical_tolerance,
+            pd_jitter=self.pd_jitter,
+            renormalize_h=False,
+            register_modules=False,
+        )
+
+    def propagate_set_complement(
+        self, belief: DensityModel, action: torch.Tensor, set: Hyperrectangle
+    ) -> QuadraticFF:
+        if not isinstance(belief, QuadraticFF):
+            raise TypeError(
+                "NeuralActionQRFF.propagate_set_complement expects QuadraticFF, got "
+                f"{type(belief).__name__}"
+            )
+        if belief.LA is not self.LA or belief.phi is not self.phi:
+            raise ValueError(
+                "belief must share LA and phi with transition (use QuadraticFF.from_rff)"
+            )
+        full_prop = self.propagate(belief, action)
+        set_prop = self.propagate_set(belief, action, set)
+        Vnext = full_prop.get_V().to_dense() - set_prop.get_V().to_dense()
+        return QuadraticFF(
+            self.LA,
+            self.phi,
+            None,
+            full_prop.psi,
+            V_fixed=FixedParameters(Vnext),
+            numerical_tolerance=belief.numerical_tolerance,
+            pd_jitter=self.pd_jitter,
+            renormalize_h=False,
+            register_modules=False,
+        )
+
+    def propagate_set_difference(
+        self,
+        belief: DensityModel,
+        action: torch.Tensor,
+        include: Hyperrectangle,
+        exclude: Hyperrectangle,
+    ) -> QuadraticFF:
+        if not isinstance(belief, QuadraticFF):
+            raise TypeError(
+                "NeuralActionQRFF.propagate_set_difference expects QuadraticFF, got "
+                f"{type(belief).__name__}"
+            )
+        if belief.LA is not self.LA or belief.phi is not self.phi:
+            raise ValueError(
+                "belief must share LA and phi with transition (use QuadraticFF.from_rff)"
+            )
+        include_prop = self.propagate_set(belief, action, include)
+        exclude_prop = self.propagate_set(belief, action, include.intersection(exclude))
+        Vnext = include_prop.get_V().to_dense() - exclude_prop.get_V().to_dense()
+        return QuadraticFF(
+            self.LA,
+            self.phi,
+            None,
+            include_prop.psi,
             V_fixed=FixedParameters(Vnext),
             numerical_tolerance=belief.numerical_tolerance,
             pd_jitter=self.pd_jitter,

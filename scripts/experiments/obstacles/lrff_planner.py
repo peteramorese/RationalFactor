@@ -8,8 +8,8 @@ from torch.utils.data import DataLoader, TensorDataset
 from motion_planning.controller import TrainableController
 from motion_planning.mdp import NeuralActionLRFF
 from motion_planning.objectives import (
-    probability_of_reach_avoid,
-    reach_avoid_probabilities,
+    probability_of_reach_avoid_safe,
+    reach_avoid_safe_probabilities,
 )
 from rational_factor.models.basis_functions import GaussianBasis
 from rational_factor.models.factor_forms import LinearFF
@@ -279,7 +279,7 @@ def plot_reach_avoid_comparison(
 
 
 if __name__ == "__main__":
-    problem_name = "icy_road_car"
+    problem_name = "kinematic_unicycle"
     problem = OPEN_LOOP_OBSERVABLE_PROBLEMS[problem_name]
 
     ###
@@ -287,12 +287,12 @@ if __name__ == "__main__":
     dtype = torch.float64
     n_basis = 500
     gaussian_std_epsilon = 1e-3
-    hidden_features = 32
+    hidden_features = 64
     num_hidden_layers = 2
     action_features = problem.system.control_dim()
 
     tran_params = {
-        "epochs": 10,
+        "epochs": 100,
         "basis_iterations": 2,
         "neural_iterations": 3,
         "weights_iterations": 3,
@@ -312,7 +312,7 @@ if __name__ == "__main__":
         "lr": 5e-1,
     }
 
-    batch_size = 16
+    batch_size = 64
     n_timesteps_prop = problem.n_timesteps
 
     ###
@@ -325,6 +325,9 @@ if __name__ == "__main__":
 
     obstacles = problem.obstacles
     goal = problem.goal
+    safe_set = problem.safe_set
+    if safe_set is None:
+        raise ValueError(f"Problem {problem_name!r} does not define a safe_set")
     n_obstacle_boxes = (
         obstacles.low.shape[0] if obstacles.is_batched else 1
     )
@@ -332,6 +335,7 @@ if __name__ == "__main__":
         f"obstacles ({n_obstacle_boxes}):\n  low={obstacles.low}\n  high={obstacles.high}"
     )
     print(f"goal:\n  low={goal.low}\n  high={goal.high}")
+    print(f"safe_set:\n  low={safe_set.low}\n  high={safe_set.high}")
     print(
         f"control_limits:\n  low={problem.control_limits.low}\n  "
         f"high={problem.control_limits.high}"
@@ -495,6 +499,10 @@ if __name__ == "__main__":
         goal.low.to(device=device, dtype=dtype),
         goal.high.to(device=device, dtype=dtype),
     )
+    safe_set_dev = Hyperrectangle(
+        safe_set.low.to(device=device, dtype=dtype),
+        safe_set.high.to(device=device, dtype=dtype),
+    )
     forbidden_dev = obstacles_dev.union(goal_dev)
 
     action_limits = Hyperrectangle(
@@ -515,14 +523,14 @@ if __name__ == "__main__":
     assert all(not p.requires_grad for p in init_model.parameters())
     assert any(p.requires_grad for p in controller.parameters())
 
-    print("Training open-loop controller (maximize reach-avoid probability)")
+    print("Training open-loop controller (maximize reach-avoid-safe probability)")
     ctrl_opt = torch.optim.Adam(controller.parameters(), lr=ctrl_params["lr"])
     best_pra = None
     best_ctrl_state = None
     for epoch in range(ctrl_params["epochs"]):
         ctrl_opt.zero_grad()
-        pra = probability_of_reach_avoid(
-            init_model, tran_model, controller, obstacles_dev, goal_dev
+        pra = probability_of_reach_avoid_safe(
+            init_model, tran_model, controller, obstacles_dev, goal_dev, safe_set_dev
         )
         loss_ctrl = -pra
         loss_ctrl.backward()
@@ -552,20 +560,20 @@ if __name__ == "__main__":
         return ctrl(k).detach().cpu()
 
     with torch.no_grad():
-        reach_belief = reach_avoid_probabilities(
-            init_model, tran_model, controller, obstacles_dev, goal_dev
+        reach_belief = reach_avoid_safe_probabilities(
+            init_model, tran_model, controller, obstacles_dev, goal_dev, safe_set_dev
         ).detach().cpu()
 
         belief_seq = [init_model]
         for t in range(n_timesteps_prop):
             belief_seq.append(
-                tran_model.propagate_set_complement(
-                    belief_seq[-1], controller(t), forbidden_dev
+                tran_model.propagate_set_difference(
+                    belief_seq[-1], controller(t), safe_set_dev, forbidden_dev
                 )
             )
         belief_seq = [b.eval() for b in belief_seq]
 
-    reach_mc = problem.test_reach_avoid_probabilities(_ctrl_k).cpu()
+    reach_mc = problem.test_reach_avoid_safe_probabilities(_ctrl_k).cpu()
     traj_free = [
         x.to(dtype=dtype)
         for x in sample_trajectories_without_collisions(

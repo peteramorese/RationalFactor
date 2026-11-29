@@ -126,6 +126,9 @@ class MarkovTransitionModel(ConditionalDensityModel):
     def propagate(self, belief: DensityModel) -> DensityModel:
         """Return the next-step belief; iterate by calling this again."""
         raise NotImplementedError("propagate not implemented")
+
+    def propagate_set(self, belief: DensityModel, set: Hyperrectangle) -> DensityModel:
+        raise NotImplementedError("propagate_set not implemented")
     
     def propagate_set_complement(self, belief: DensityModel, set: Hyperrectangle) -> DensityModel:
         raise NotImplementedError("propagate_set_complement not implemented")

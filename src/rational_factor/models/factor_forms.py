@@ -144,33 +144,42 @@ class LinearRFF(MarkovTransitionModel):
         return LinearFF(self.a, self.phi, FixedParameters(cp.to_dense()), self.psi, numerical_tolerance=belief.numerical_tolerance,
             renormalize_h=False, register_modules=False)
 
-    def propagate_set_complement(self, belief: "LinearFF", set: Hyperrectangle) -> "LinearFF":
+    def propagate_set(self, belief: "LinearFF", set: Hyperrectangle) -> "LinearFF":
         if not isinstance(belief, LinearFF):
             raise TypeError(
-                "LinearRFF.propagate_set_complement expects a LinearFF belief, got "
+                "LinearRFF.propagate_set expects a LinearFF belief, got "
                 f"{type(belief).__name__}"
             )
-        
+
         tol = self.numerical_tolerance
         a = as_vector(self.a(), numerical_tolerance=tol)
         B = as_matrix(self.B())
         c = as_vector(belief.c(), numerical_tolerance=tol)
         if belief.is_auto_normalized():
             c = belief.norm_constant() * c
-        
+
         # Omega2 between RFF bases used for normalization
         Omega2_normalization = as_matrix(self.psi.Omega2(self.phi))
 
-        # Omega2 between RFF input basis and belief basis for transition
-        Omega2_transition = as_matrix(belief.psi.Omega2(self.phi))
-
-        # Omega2 for each
+        # Omega2 restricted to the set
         Omega2_set_transition = as_matrix(belief.psi.Omega2(self.phi, domain=set))
 
-        full_prop_cp = self._propagate_c(B, Omega2_normalization, Omega2_transition, a, c)
         set_prop_cp = self._propagate_c(B, Omega2_normalization, Omega2_set_transition, a, c)
+        cp = set_prop_cp.to_dense().sum(dim=0)
 
-        cp = full_prop_cp.to_dense() - set_prop_cp.to_dense().sum(dim=0)
+        return LinearFF(self.a, self.phi, FixedParameters(cp), self.psi, numerical_tolerance=belief.numerical_tolerance,
+            renormalize_h=False, register_modules=False)
+
+    def propagate_set_complement(self, belief: "LinearFF", set: Hyperrectangle) -> "LinearFF":
+        if not isinstance(belief, LinearFF):
+            raise TypeError(
+                "LinearRFF.propagate_set_complement expects a LinearFF belief, got "
+                f"{type(belief).__name__}"
+            )
+
+        full_prop = self.propagate(belief)
+        set_prop = self.propagate_set(belief, set)
+        cp = full_prop.c() - set_prop.c()
 
         return LinearFF(self.a, self.phi, FixedParameters(cp), self.psi, numerical_tolerance=belief.numerical_tolerance,
             renormalize_h=False, register_modules=False)
@@ -558,10 +567,10 @@ class QuadraticRFF(MarkovTransitionModel):
             register_modules=False,
         )
 
-    def propagate_set_complement(self, belief: 'QuadraticFF', set: Hyperrectangle) -> 'QuadraticFF':
+    def propagate_set(self, belief: 'QuadraticFF', set: Hyperrectangle) -> 'QuadraticFF':
         if not isinstance(belief, QuadraticFF):
             raise TypeError(
-                'QuadraticRFF.propagate_set_complement expects QuadraticFF, got '
+                'QuadraticRFF.propagate_set expects QuadraticFF, got '
                 f'{type(belief).__name__}'
             )
         if belief.LA is not self.LA or belief.phi is not self.phi:
@@ -573,16 +582,32 @@ class QuadraticRFF(MarkovTransitionModel):
             Z = belief.norm_constant()
             V = DenseMatrix(V.to_dense() * Z[..., None, None])
 
-        # Omega22 between RFF input basis and belief basis for transition
-        Omega22_transition = as_matrix(self.phi.Omega22(belief.psi))
-
-        # Omega22 restricted to the obstacle set
+        # Omega22 restricted to the set
         Omega22_set_transition = as_matrix(self.phi.Omega22(belief.psi, domain=set))
 
-        full_prop_V = self._propagate_V(Q0, T, Omega22_transition, V)
         set_prop_V = self._propagate_V(Q0, T, Omega22_set_transition, V)
+        Vnext = set_prop_V.to_dense().sum(dim=0)
 
-        Vnext = full_prop_V.to_dense() - set_prop_V.to_dense().sum(dim=0)
+        return QuadraticFF(
+            self.LA, self.phi, None, self.psi,
+            V_fixed=FixedParameters(Vnext),
+            numerical_tolerance=belief.numerical_tolerance,
+            pd_jitter=self.pd_jitter, renormalize_h=False,
+            register_modules=False,
+        )
+
+    def propagate_set_complement(self, belief: 'QuadraticFF', set: Hyperrectangle) -> 'QuadraticFF':
+        if not isinstance(belief, QuadraticFF):
+            raise TypeError(
+                'QuadraticRFF.propagate_set_complement expects QuadraticFF, got '
+                f'{type(belief).__name__}'
+            )
+        if belief.LA is not self.LA or belief.phi is not self.phi:
+            raise ValueError('belief must share LA and phi with transition (use QuadraticFF.from_rff)')
+
+        full_prop = self.propagate(belief)
+        set_prop = self.propagate_set(belief, set)
+        Vnext = full_prop.get_V().to_dense() - set_prop.get_V().to_dense()
 
         return QuadraticFF(
             self.LA, self.phi, None, self.psi,

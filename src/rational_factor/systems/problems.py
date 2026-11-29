@@ -144,6 +144,7 @@ class ControlledProblem(FullyObservableProblem):
     obstacles: Hyperrectangle
     control_limits: Hyperrectangle
     control_sampler: Callable[[int], torch.Tensor]
+    safe_set: Hyperrectangle | None = None
 
     def train_state_transition_data(self):
         with torch.random.fork_rng():
@@ -203,6 +204,39 @@ class ControlledProblem(FullyObservableProblem):
             reached = active & in_goal & ~in_obs
             probs.append(reached.to(dtype=torch.float32).sum() / float(n))
             active = active & ~(in_goal | in_obs)
+        return torch.stack(probs)
+
+    def test_reach_avoid_safe_probabilities(
+        self, controller, safe_set: Hyperrectangle | None = None
+    ) -> torch.Tensor:
+        """Per-timestep first-hit goal probabilities under reach-avoid with a safe-set constraint.
+
+        Samples ``test_data(controller)``, then walks the horizon while removing
+        any particle that has left ``safe_set`` or entered ``obstacles`` or
+        ``goal``. At time ``t`` the returned entry is
+        ``(# still-active particles that lie in goal ∩ safe_set and not in obstacles) / n_trajectories_test``.
+        Summing the returned length-``(n_timesteps + 1)`` tensor gives the
+        Monte Carlo reach-avoid-safe probability.
+        """
+        if safe_set is None:
+            safe_set = self.safe_set
+        if safe_set is None:
+            raise ValueError("safe_set must be provided or defined on the problem")
+
+        traj_data = self.test_data(controller)
+        n = traj_data[0].shape[0]
+        if n == 0:
+            return torch.zeros(len(traj_data), dtype=torch.float32)
+
+        active = torch.ones(n, dtype=torch.bool, device=traj_data[0].device)
+        probs = []
+        for x_t in traj_data:
+            in_safe = safe_set.contains_any(x_t)
+            in_goal = self.goal.contains_any(x_t)
+            in_obs = self.obstacles.contains_any(x_t)
+            reached = active & in_safe & in_goal & ~in_obs
+            probs.append(reached.to(dtype=torch.float32).sum() / float(n))
+            active = active & in_safe & ~(in_goal | in_obs)
         return torch.stack(probs)
 
     def random_test_controllers(self, n_controllers: int):
@@ -478,8 +512,8 @@ OPEN_LOOP_OBSERVABLE_PROBLEMS = {
             covariance=torch.diag(torch.tensor([0.12, 0.12, 0.08]) ** 2),
         ),
         prev_state_sampler=make_uniform_state_sampler(
-            low=torch.tensor([-8.0, -8.0, -3.141593]),
-            high=torch.tensor([8.0, 8.0, 3.141593]),
+            low=torch.tensor([-6.0, -6.0, -3.141593]),
+            high=torch.tensor([6.0, 6.0, 3.141593]),
         ),
         # Per-step heading change (rad); matches training sampler support.
         control_limits=Hyperrectangle(torch.tensor([-0.5]), torch.tensor([0.5])),
@@ -495,6 +529,10 @@ OPEN_LOOP_OBSERVABLE_PROBLEMS = {
                 {0: (1.5, 2.0), 1: (-1.0, 1.0)},
                 {0: (-1.5, -1.0), 1: (1.5, 3.0)},
             ],
+        ),
+        safe_set=Hyperrectangle(
+            torch.tensor([-4.0, -4.0, -2.5]),
+            torch.tensor([4.0, 4.0, 2.5]),
         ),
         n_timesteps=15,
         n_trajectories_test=5000,
@@ -543,6 +581,10 @@ OPEN_LOOP_OBSERVABLE_PROBLEMS = {
                 {0: (6.0, 1e6)},
             ],
         ),
+        safe_set=Hyperrectangle(
+            torch.tensor([0.0, 0.0, -0.45, 2.0, -1.2, -0.5]),
+            torch.tensor([6.0, 27.0, 0.45, 9.0, 1.2, 0.5]),
+        ),
         n_timesteps=15,
         n_trajectories_test=2000,
         n_data_tran=30000,
@@ -570,6 +612,7 @@ OPEN_LOOP_OBSERVABLE_PROBLEMS = {
         ),
         goal=Hyperrectangle(torch.tensor([2.0]), torch.tensor([3.0])),
         obstacles=Hyperrectangle(torch.tensor([0.6]), torch.tensor([1.2])),
+        safe_set=Hyperrectangle(torch.tensor([-3.0]), torch.tensor([3.5])),
         n_timesteps=10,
         n_trajectories_test=5000,
         n_data_tran=30000,
@@ -608,6 +651,10 @@ OPEN_LOOP_OBSERVABLE_PROBLEMS = {
                 {0: (-1.5, -0.5), 1: (0.5, 1.5)},
                 {0: (0.8, 1.6), 1: (-1.2, -0.2)},
             ],
+        ),
+        safe_set=Hyperrectangle(
+            torch.tensor([-2.5, -2.5]),
+            torch.tensor([2.5, 2.8]),
         ),
         n_timesteps=10,
         n_trajectories_test=5000,
@@ -650,6 +697,10 @@ OPEN_LOOP_OBSERVABLE_PROBLEMS = {
                 {2: (1.2, 6.0)},
                 {2: (-6.0, -1.2)},
             ],
+        ),
+        safe_set=Hyperrectangle(
+            torch.tensor([-3.5, -4.0, -1.2, -4.0]),
+            torch.tensor([4.5, 4.0, 1.2, 4.0]),
         ),
         n_timesteps=10,
         n_trajectories_test=5000,
@@ -695,6 +746,10 @@ OPEN_LOOP_OBSERVABLE_PROBLEMS = {
                 {0: (-0.8, 0.8), 1: (1.0, 2.2)},
             ],
         ),
+        safe_set=Hyperrectangle(
+            torch.tensor([-3.0, -3.0, -2.5, -2.5, -1.5, -2.5]),
+            torch.tensor([5.0, 5.0, 2.5, 2.5, 3.0, 2.5]),
+        ),
         n_timesteps=15,
         n_trajectories_test=5000,
         n_data_tran=30000,
@@ -739,6 +794,10 @@ OPEN_LOOP_OBSERVABLE_PROBLEMS = {
                 {0: (-1.5, -0.3), 1: (1.0, 2.5)},
             ],
         ),
+        safe_set=Hyperrectangle(
+            torch.tensor([-3.5, -3.5, -2.5, -6.0, -6.0, -7.0]),
+            torch.tensor([4.5, 4.5, 2.5, 6.0, 6.0, 7.0]),
+        ),
         n_timesteps=10,
         n_trajectories_test=5000,
         n_data_tran=30000,
@@ -779,6 +838,10 @@ OPEN_LOOP_OBSERVABLE_PROBLEMS = {
                 {0: (1.0, 2.2), 1: (-0.8, 0.8), 2: (0.0, 2.5)},
                 {0: (-0.8, 0.8), 1: (1.0, 2.2), 2: (0.0, 2.5)},
             ],
+        ),
+        safe_set=Hyperrectangle(
+            torch.tensor([-4.0, -4.0, -1.0, -4.0, -4.0, -4.0, -4.0, -4.0, -4.0, -4.0, -4.0, -4.0]),
+            torch.tensor([5.5, 5.5, 4.5, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0]),
         ),
         n_timesteps=15,
         n_trajectories_test=5000,
@@ -831,6 +894,10 @@ OPEN_LOOP_OBSERVABLE_PROBLEMS = {
                 {0: (1.5, 3.0), 1: (-1.0, 1.0), 2: (2.0, 6.0)},
                 {0: (3.5, 4.5), 1: (1.5, 3.0), 2: (2.0, 6.0)},
             ],
+        ),
+        safe_set=Hyperrectangle(
+            systems.Aircraft.PREV_MEAN - 1.5 * systems.Aircraft.PREV_STD_NORM,
+            systems.Aircraft.PREV_MEAN + 1.5 * systems.Aircraft.PREV_STD_NORM,
         ),
         n_timesteps=10,
         n_trajectories_test=5000,
@@ -1037,6 +1104,7 @@ def _make_bounded_ol_problem(
         control_sampler=base.control_sampler,
         goal=base.goal,
         obstacles=base.obstacles,
+        safe_set=base.safe_set,
         n_timesteps=base.n_timesteps,
         n_trajectories_test=base.n_trajectories_test,
         n_data_tran=base.n_data_tran,

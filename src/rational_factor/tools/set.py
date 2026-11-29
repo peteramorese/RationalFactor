@@ -81,6 +81,27 @@ class Hyperrectangle:
             torch.cat([high_a, high_b], dim=0),
         )
 
+    def intersection(self, other: "Hyperrectangle") -> "Hyperrectangle":
+        """Pairwise intersection of boxes in ``self`` and ``other``.
+
+        Empty intersections are clamped to zero-volume boxes (``high == low``)
+        so integrals over the result vanish without empty-batch edge cases.
+        """
+        if self.dim != other.dim:
+            raise ValueError(
+                f"intersection requires matching dim, got {self.dim} and {other.dim}"
+            )
+        low_a = self.low if self.is_batched else self.low.unsqueeze(0)
+        high_a = self.high if self.is_batched else self.high.unsqueeze(0)
+        low_b = other.low if other.is_batched else other.low.unsqueeze(0)
+        high_b = other.high if other.is_batched else other.high.unsqueeze(0)
+        low = torch.maximum(low_a[:, None, :], low_b[None, :, :]).reshape(-1, self.dim)
+        high = torch.minimum(high_a[:, None, :], high_b[None, :, :]).reshape(-1, self.dim)
+        high = torch.maximum(low, high)
+        if not self.is_batched and not other.is_batched:
+            return Hyperrectangle(low[0], high[0])
+        return Hyperrectangle(low, high)
+
     def __str__(self):
         return f"Hyperrectangle(low={self.low}, high={self.high})"
 

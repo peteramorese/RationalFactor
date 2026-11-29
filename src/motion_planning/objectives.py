@@ -64,3 +64,44 @@ def probability_of_reach_avoid(
     return reach_avoid_probabilities(
         init_belief, mdp, controller, obstacles, goal
     ).sum()
+
+
+def reach_avoid_safe_probabilities(
+    init_belief: DensityModel,
+    mdp: MarkovDecisionProcess,
+    controller: TrainableController,
+    obstacles: Hyperrectangle,
+    goal: Hyperrectangle,
+    safe_set: Hyperrectangle,
+) -> torch.Tensor:
+    """Per-timestep first-hit goal mass under reach-avoid with a safe-set constraint.
+
+    Same absorbing semantics as ``reach_avoid_probabilities``, except mass is
+    also required to stay within ``safe_set`` at every step: at each step
+    ``t -> t + 1``, only mass inside ``safe_set \\ (obstacles ∪ goal)`` is
+    propagated, and the first-hit goal mass is the integral over
+    ``goal ∩ safe_set``. Length is ``controller.n_timesteps() + 1``.
+    """
+    forbidden = obstacles.union(goal)
+    safe_goal = goal.intersection(safe_set)
+    probs = [_mass(init_belief.integrate(safe_goal))]
+    belief = init_belief
+    for t in range(controller.n_timesteps()):
+        u = controller(t)
+        belief = mdp.propagate_set_difference(belief, u, safe_set, forbidden)
+        probs.append(_mass(belief.integrate(safe_goal)))
+    return torch.stack(probs)
+
+
+def probability_of_reach_avoid_safe(
+    init_belief: DensityModel,
+    mdp: MarkovDecisionProcess,
+    controller: TrainableController,
+    obstacles: Hyperrectangle,
+    goal: Hyperrectangle,
+    safe_set: Hyperrectangle,
+) -> torch.Tensor:
+    """Total reach-avoid probability while staying within ``safe_set``."""
+    return reach_avoid_safe_probabilities(
+        init_belief, mdp, controller, obstacles, goal, safe_set
+    ).sum()
