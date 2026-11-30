@@ -6,7 +6,7 @@ import torch
 from rational_factor.models.basis_functions import GaussianBasis, SeparableGaussianBasis
 from rational_factor.models.belief_encoders import (
     BeliefEncoder, EvaluationEncoder, FactorFormInnerProductEncoder,
-    InnerProductEncoder,
+    InnerProductEncoder, MomentEncoder, linear_ff_moments,
 )
 from rational_factor.models.factor_forms import LinearFF
 from rational_factor.models.parameters import FixedParameters, TrainableParameters, PositiveParameters
@@ -208,3 +208,58 @@ def test_evaluation_encoder_for_absorbed_normalization():
     encoder = EvaluationEncoder(2, 4, 5).double()
     torch.testing.assert_close(encoder.features(original), encoder.features(absorbed),
                                rtol=1e-12, atol=1e-12)
+
+
+def test_moment_encoder_matches_numerical_moments_and_invariances():
+    # Verify exact analytical mean/cov against 2D grid quadrature for full Gaussian LinearFF.
+    p = belief()
+    x = torch.linspace(-6.5, 6.5, 175, dtype=torch.float64)
+    y = torch.linspace(-6.5, 6.5, 175, dtype=torch.float64)
+    X, Y = torch.meshgrid(x, y, indexing="ij")
+    points = torch.stack([X.reshape(-1), Y.reshape(-1)], dim=-1)
+    dx = (x[1] - x[0]) * (y[1] - y[0])
+    pdf = p(points)
+    num_mean = (points * pdf[:, None]).sum(0) * dx
+    centered = points - num_mean
+    num_cov = torch.einsum("ni,nj,n->ij", centered, centered, pdf) * dx
+
+    mean, cov = linear_ff_moments(p)
+    assert mean.shape == (1, 2) and cov.shape == (1, 2, 2)
+    torch.testing.assert_close(mean[0], num_mean, atol=2e-5, rtol=1e-4)
+    torch.testing.assert_close(cov[0], num_cov, atol=5e-5, rtol=1e-4)
+
+    # Verify separable Gaussian LinearFF matches full Gaussian LinearFF moments.
+    def sep(means, vars_):
+        m = torch.tensor(means, dtype=torch.float64).T.unsqueeze(0)
+        s = torch.tensor(vars_, dtype=torch.float64).sqrt().T.unsqueeze(0)
+        return SeparableGaussianBasis(FixedParameters(m), FixedParameters(s))
+
+    p_sep = LinearFF(
+        FixedParameters(torch.tensor([[0.25, 0.4, 0.35]], dtype=torch.float64)),
+        sep([[-0.8, 0.1], [0.7, -0.5], [1.1, 0.8]], [[0.9, 0.7], [0.6, 0.9], [0.8, 0.6]]),
+        FixedParameters(torch.tensor([[0.65, 0.35]], dtype=torch.float64)),
+        sep([[0.2, 0.3], [-0.4, -0.8]], [[0.7, 0.8], [1.0, 0.5]]),
+        renormalize_h=True,
+    )
+    mean_sep, cov_sep = linear_ff_moments(p_sep)
+    torch.testing.assert_close(mean_sep, mean, atol=1e-12, rtol=1e-12)
+    torch.testing.assert_close(cov_sep, cov, atol=1e-12, rtol=1e-12)
+
+    encoder = MomentEncoder(2, 7, mean_scale=3.0, cov_scale=2.0,
+                            hidden_features=20, num_hidden_layers=1).double()
+    ref = encoder.encode(p)
+    assert ref.shape == (1, 7) and torch.isfinite(ref).all()
+    # Permutation, factor-swap, and factor-rescaling invariance.
+    torch.testing.assert_close(ref, encoder.encode(belief(reverse_g=True, reverse_h=True)),
+                               atol=1e-12, rtol=1e-12)
+    torch.testing.assert_close(ref, encoder.encode(belief(swap=True)), atol=1e-12, rtol=1e-12)
+    torch.testing.assert_close(ref, encoder.encode(belief(g_scale=5.0, h_scale=0.2)),
+                               atol=1e-12, rtol=1e-12)
+    torch.testing.assert_close(ref, encoder.encode(p.absorb_norm_constant()),
+                               atol=1e-12, rtol=1e-12)
+    # Differentiability into belief parameters and encoder MLP.
+    p_train = belief(trainable=True)
+    encoder.encode(p_train).square().sum().backward()
+    for param in p_train.parameters():
+        assert param.grad is not None and torch.isfinite(param.grad).all()
+    assert any(param.grad is not None and param.grad.abs().sum() > 0 for param in encoder.parameters())

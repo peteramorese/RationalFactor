@@ -147,6 +147,7 @@ def init_gaussian_basis_params_gmm(
     max_iter: int = 100,
     random_state: int | None = 0,
     epsilon: float = 0.0,
+    exact_stds: bool = False,
     dtype: torch.dtype | None = None,
     device: torch.device | str | None = None,
 ):
@@ -210,7 +211,18 @@ def init_gaussian_basis_params_gmm(
     stds = variances.clamp_min(torch.finfo(out_dtype).eps).sqrt().T.contiguous().unsqueeze(0)
 
     mean_params = TrainableParameters.from_values(means, trainable=True)
-    std_params = PositiveParameters.from_values(stds, trainable=True, epsilon=epsilon)
+    if exact_stds:
+        # Invert PositiveParameters' epsilon + softplus(raw) so initial effective stds
+        # match the GMM EM standard deviations instead of inflating via softplus.
+        target = (stds - epsilon).clamp_min(1e-6)
+        raw_stds = torch.where(
+            target > 20.0,
+            target,
+            torch.log(torch.expm1(target)),
+        )
+        std_params = PositiveParameters.from_values(raw_stds, trainable=True, epsilon=epsilon)
+    else:
+        std_params = PositiveParameters.from_values(stds, trainable=True, epsilon=epsilon)
     return mean_params, std_params
 
 

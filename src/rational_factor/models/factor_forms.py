@@ -322,8 +322,11 @@ class BeliefConditionedRFF(LinearRFF):
         x = conditioner
         tol = self.numerical_tolerance
         phi_x = as_vector(belief.phi(x), numerical_tolerance=tol)
-        phi_xp = as_vector(self.phi(xp, **context), numerical_tolerance=tol)
         psi_xp = as_vector(self.psi(xp, **context), numerical_tolerance=tol)
+        phi_xp = (
+            psi_xp if self.phi is self.psi
+            else as_vector(self.phi(xp, **context), numerical_tolerance=tol)
+        )
         g_in = (a_in * phi_x).sum().clamp_min(0)
         g_out = (a_out * phi_xp).sum().clamp_min(0)
         f = (phi_x * (a_scaled * B.matvec(psi_xp.to_dense() / q.to_dense()))).sum().clamp_min(0)

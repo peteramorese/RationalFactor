@@ -242,3 +242,99 @@ class EvaluationEncoder(_LinearFFEncoder):
 
     def encode(self, belief: DensityModel) -> torch.Tensor:
         return self.network(self.features(belief))
+
+
+def linear_ff_moments(belief: DensityModel) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute the exact analytical mean ``(1, d)`` and covariance ``(1, d, d)`` of a Gaussian LinearFF.
+
+    Since each pairwise product ``phi_i(x) * psi_j(x)`` of Gaussian basis
+    components is an unnormalized Gaussian with total mass ``Omega2_{ij}``,
+    a singleton ``LinearFF`` is a finite Gaussian mixture with weights
+    ``w_{ij} proportional to a_i * c_j * Omega2_{ij}``. This holds regardless of
+    whether ``belief`` is auto-normalized or sub-normalized (returning the
+    conditional moments of the normalized density).
+    """
+    if not isinstance(belief, LinearFF):
+        raise TypeError(f"expected a LinearFF belief, got {type(belief).__name__}")
+    if belief.phi.batch_size() != 1 or belief.psi.batch_size() != 1:
+        raise ValueError("linear_ff_moments requires a singleton LinearFF parameter batch")
+    valid = (GaussianBasis, SeparableGaussianBasis)
+    if not isinstance(belief.phi, valid) or not isinstance(belief.psi, valid):
+        raise TypeError("linear_ff_moments requires Gaussian or SeparableGaussian belief bases")
+
+    omega2 = belief.phi.Omega2(belief.psi).to_dense()  # (1, n_phi, n_psi)
+    a = _LinearFFEncoder._coefficients(belief.a)  # (1, n_phi)
+    c = _LinearFFEncoder._coefficients(belief.c)  # (1, n_psi)
+    w = omega2 * a.unsqueeze(-1) * c.unsqueeze(-2)  # (1, n_phi, n_psi)
+    eps = torch.finfo(w.dtype).tiny
+    w = w / w.sum(dim=(-2, -1), keepdim=True).clamp_min(eps)
+
+    if isinstance(belief.phi, SeparableGaussianBasis) and isinstance(belief.psi, SeparableGaussianBasis):
+        mu1, s1 = belief.phi.means_stds()  # (1, d, n_phi)
+        mu2, s2 = belief.psi.means_stds()  # (1, d, n_psi)
+        v1 = s1.square().unsqueeze(-1)  # (1, d, n_phi, 1)
+        v2 = s2.square().unsqueeze(-2)  # (1, d, 1, n_psi)
+        v_sum = (v1 + v2).clamp_min(eps)
+        v_prod = (v1 * v2) / v_sum  # (1, d, n_phi, n_psi)
+        mu_prod = (mu1.unsqueeze(-1) * v2 + mu2.unsqueeze(-2) * v1) / v_sum
+        mean = (w.unsqueeze(1) * mu_prod).sum(dim=(-2, -1))  # (1, d)
+        diff = mu_prod - mean.unsqueeze(-1).unsqueeze(-1)  # (1, d, n_phi, n_psi)
+        cov = torch.einsum("bij,bdij,beij->bde", w, diff, diff)
+        cov = cov + torch.diag_embed((w.unsqueeze(1) * v_prod).sum(dim=(-2, -1)))
+        return mean, cov
+
+    # General path supporting full-covariance GaussianBasis (or mixed full/separable).
+    mu1, cov1, _ = GaussianBasis._extract(belief.phi)  # (1, n_phi, d), (1, n_phi, d, d)
+    mu2, cov2, _ = GaussianBasis._extract(belief.psi)  # (1, n_psi, d), (1, n_psi, d, d)
+    prec1 = torch.linalg.inv(cov1)  # (1, n_phi, d, d)
+    prec2 = torch.linalg.inv(cov2)  # (1, n_psi, d, d)
+    prec_sum = prec1.unsqueeze(2) + prec2.unsqueeze(1)  # (1, n_phi, n_psi, d, d)
+    cov_prod = torch.linalg.inv(prec_sum)  # (1, n_phi, n_psi, d, d)
+    rhs1 = torch.einsum("bide,bie->bid", prec1, mu1).unsqueeze(2)
+    rhs2 = torch.einsum("bjde,bje->bjd", prec2, mu2).unsqueeze(1)
+    mu_prod = torch.einsum("bijde,bije->bijd", cov_prod, rhs1 + rhs2)  # (1, n_phi, n_psi, d)
+    mean = torch.einsum("bij,bijd->bd", w, mu_prod)  # (1, d)
+    diff = mu_prod - mean[:, None, None, :]  # (1, n_phi, n_psi, d)
+    cov = torch.einsum("bij,bijd,bije->bde", w, diff, diff) + torch.einsum("bij,bijde->bde", w, cov_prod)
+    return mean, cov
+
+
+class MomentEncoder(_LinearFFEncoder):
+    """Encode a Gaussian LinearFF via its exact analytical mean and covariance.
+
+    Computes the closed-form first and second moments ``(mean, cov)`` from
+    ``linear_ff_moments(belief)``, extracts ``[mean / mean_scale,
+    upper_tri(cov) / cov_scale]``, and maps them through an MLP. Unlike fixed
+    evaluation or inner-product probe points, moment features remain well-scaled
+    and informative anywhere in state space as the belief translates.
+    """
+
+    def __init__(
+        self,
+        dim: int,
+        encoding_dim: int,
+        *,
+        mean_scale: float = 1.0,
+        cov_scale: float = 1.0,
+        hidden_features: int = 128,
+        num_hidden_layers: int = 2,
+    ):
+        in_features = dim + dim * (dim + 1) // 2
+        super().__init__(dim, in_features, encoding_dim, hidden_features, num_hidden_layers)
+        if mean_scale <= 0 or cov_scale <= 0:
+            raise ValueError("mean_scale and cov_scale must be positive")
+        self.mean_scale = float(mean_scale)
+        self.cov_scale = float(cov_scale)
+        tri = torch.triu_indices(self.dim, self.dim)
+        self.register_buffer("_tri_row", tri[0], persistent=False)
+        self.register_buffer("_tri_col", tri[1], persistent=False)
+
+    def features(self, belief: DensityModel) -> torch.Tensor:
+        """Return scaled ``[mean, upper_tri(cov)]`` with shape ``(1, d + d*(d+1)//2)``."""
+        belief = self._check_belief(belief)
+        mean, cov = linear_ff_moments(belief)
+        cov_tri = cov[:, self._tri_row, self._tri_col]
+        return torch.cat((mean / self.mean_scale, cov_tri / self.cov_scale), dim=-1)
+
+    def encode(self, belief: DensityModel) -> torch.Tensor:
+        return self.network(self.features(belief))

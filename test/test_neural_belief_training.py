@@ -8,7 +8,7 @@ import torch
 from motion_planning.mdp import NeuralBeliefLRFF
 from motion_planning.train import (
     fit_state_density_flow, importance_weights,
-    train_neural_belief_lrff,
+    prune_importance_weights, train_neural_belief_lrff,
 )
 from rational_factor.models.basis_functions import SeparableGaussianBasis
 from rational_factor.models.belief_encoders import EvaluationEncoder
@@ -37,7 +37,7 @@ def make_model():
     encoder = EvaluationEncoder(dim=1, n_points=3, encoding_dim=4,
                                 hidden_features=12, num_hidden_layers=1)
     return NeuralBeliefLRFF(features=1, action_features=1, encoder=encoder,
-                            n_g_basis=1, n_psi_basis=3,
+                            n_g_basis=1, n_psi_basis=1,
                             hidden_features=12, num_hidden_layers=1).double()
 
 
@@ -131,7 +131,7 @@ def test_two_dimensional_flow_and_action_batch_gradient():
                                 hidden_features=10, num_hidden_layers=1)
     mdp = NeuralBeliefLRFF(
         features=2, action_features=2, encoder=encoder,
-        n_g_basis=2, n_psi_basis=3, hidden_features=12,
+        n_g_basis=2, n_psi_basis=2, hidden_features=12,
         num_hidden_layers=1,
     ).double()
     u = torch.randn(11, 2, dtype=DTYPE)
@@ -143,3 +143,121 @@ def test_two_dimensional_flow_and_action_batch_gradient():
     assert all(any(p.grad is not None and torch.isfinite(p.grad).all()
                    for p in module.parameters())
                for module in (mdp.encoder, mdp.a, mdp.B._values))
+
+
+def test_prune_importance_weights():
+    weights = torch.tensor([0.50, 0.05, 0.25, 0.02, 0.15, 0.03], dtype=DTYPE)
+    # Sorted weights: [0.02 (idx 3), 0.03 (idx 5), 0.05 (idx 1), 0.15 (idx 4), 0.25 (idx 2), 0.50 (idx 0)]
+    # Cumulative:      0.02,         0.05,         0.10,         0.25,         0.50,         1.00
+    kept_idx, kept_w = prune_importance_weights(weights, prune_epsilon=0.10)
+    assert set(kept_idx.tolist()) == {0, 2, 4}
+    torch.testing.assert_close(kept_w.sum(), torch.tensor(1.0, dtype=DTYPE), atol=1e-12, rtol=0)
+    torch.testing.assert_close(
+        kept_w, weights[kept_idx] / weights[kept_idx].sum(), atol=1e-12, rtol=0
+    )
+
+    kept_idx0, kept_w0 = prune_importance_weights(weights, prune_epsilon=0.0)
+    assert kept_idx0.numel() == weights.numel()
+    torch.testing.assert_close(kept_w0, weights)
+
+    with pytest.raises(ValueError, match="prune_epsilon"):
+        prune_importance_weights(weights, prune_epsilon=-0.01)
+    with pytest.raises(ValueError, match="prune_epsilon"):
+        prune_importance_weights(weights, prune_epsilon=1.0)
+
+
+def test_multi_rollout_gradients_and_pruning():
+    torch.manual_seed(42)
+    belief = make_belief()
+    data = synthetic_data(64)
+    u, x, xp = data
+    flow, _ = fit_state_density_flow(x, epochs=2, batch_size=32, num_layers=2, hidden_features=12)
+
+    # 1. Verify multi-rollout gradient accumulation matches exact full-batch average gradient.
+    model_ref = make_model()
+    model_train = make_model()
+    model_train.load_state_dict(model_ref.state_dict())
+
+    rollout_actions = torch.tensor(
+        [[[-0.2], [0.3]], [[0.4], [-0.1]], [[0.0], [0.25]]], dtype=DTYPE
+    )
+    with torch.no_grad():
+        log_mu = flow.log_density(x).reshape(-1)
+        all_beliefs = []
+        all_weights = []
+        for r in range(3):
+            cur = belief
+            for t in range(2):
+                w, _ = importance_weights(cur, x, log_mu)
+                all_beliefs.append(cur)
+                all_weights.append(w)
+                if t + 1 < 2:
+                    cur = model_ref.propagate(cur, rollout_actions[r, t])
+
+    # Reference gradient: mean over all 3 * 2 = 6 beliefs on the full dataset.
+    model_ref.zero_grad(set_to_none=True)
+    ref_losses = [
+        -(w * model_ref.log_density(xp, conditioner=x, action=u, belief=b)).sum()
+        for b, w in zip(all_beliefs, all_weights)
+    ]
+    ref_loss = torch.stack(ref_losses).mean()
+    ref_loss.backward()
+    ref_grads = [p.grad.detach().clone() for p in model_ref.parameters()]
+    assert all(g is not None and torch.isfinite(g).all() for g in ref_grads)
+
+    # Single full-batch epoch with n_rollouts=3, SGD-equivalent check via 1 step (batch_size=64).
+    result = train_neural_belief_lrff(
+        belief, model_train, data, horizon=2, epochs=1, batch_size=64,
+        n_rollouts=3, learning_rate=1e-3, grad_clip=None,
+        rollout_actions=rollout_actions, input_density=flow,
+    )
+    assert len(result.losses) == 1
+    torch.testing.assert_close(
+        torch.tensor(result.losses[0], dtype=DTYPE), ref_loss.detach(), atol=1e-10, rtol=1e-10
+    )
+    assert len(result.effective_sample_sizes[0]) == 6
+    assert result.rollout_actions[0].shape == (3, 2, 1)
+    assert any(
+        not torch.allclose(p_ref, p_tr)
+        for p_ref, p_tr in zip(model_ref.parameters(), model_train.parameters())
+    )
+
+    # 2. Verify multi-rollout with particle pruning and random action sampling.
+    model_pruned = make_model()
+    initial = [p.detach().clone() for p in model_pruned.parameters()]
+    result_pruned = train_neural_belief_lrff(
+        belief, model_pruned, data, horizon=2, epochs=2, batch_size=16,
+        n_rollouts=3, prune_epsilon=0.05, learning_rate=5e-4,
+        input_density=flow,
+    )
+    assert len(result_pruned.losses) == 2
+    assert all(math.isfinite(v) for v in result_pruned.losses)
+    assert all(len(row) == 6 for row in result_pruned.effective_sample_sizes)
+    assert all(a.shape == (3, 2, 1) for a in result_pruned.rollout_actions)
+    assert any(not torch.allclose(old, new) for old, new in zip(initial, model_pruned.parameters()))
+
+
+def test_horizon_curriculum_weight_decay_and_cosine_lr():
+    torch.manual_seed(7)
+    belief = make_belief()
+    data = synthetic_data(64)
+    flow, _ = fit_state_density_flow(data[1], epochs=2, batch_size=32, num_layers=2, hidden_features=12)
+
+    model = make_model()
+    result = train_neural_belief_lrff(
+        belief, model, data, horizon=4, epochs=6, batch_size=32,
+        learning_rate=1e-3, weight_decay=1e-2, cosine_lr=True,
+        curriculum_fraction=0.5, n_rollouts=2, input_density=flow,
+    )
+    # ramp_epochs = int(0.5 * 6) = 3 -> active horizons across 6 epochs: [1, 2, 3, 4, 4, 4]
+    expected_ess_counts = [2 * h for h in (1, 2, 3, 4, 4, 4)]
+    assert [len(row) for row in result.effective_sample_sizes] == expected_ess_counts
+    assert all(math.isfinite(v) for v in result.losses)
+
+    with pytest.raises(ValueError, match="weight_decay"):
+        train_neural_belief_lrff(belief, model, data, horizon=2, epochs=1, weight_decay=-1e-3, input_density=flow)
+    with pytest.raises(ValueError, match="curriculum_fraction"):
+        train_neural_belief_lrff(belief, model, data, horizon=2, epochs=1, curriculum_fraction=1.0, input_density=flow)
+    with pytest.raises(ValueError, match="lr_min_factor"):
+        train_neural_belief_lrff(belief, model, data, horizon=2, epochs=1, lr_min_factor=0.0, input_density=flow)
+

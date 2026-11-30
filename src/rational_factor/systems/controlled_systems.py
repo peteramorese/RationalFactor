@@ -152,14 +152,14 @@ class ControlledVanDerPol(ControllableStochasticSystem, systems.VanDerPol):
         self.cov = covariance
 
     def next_state(self, x: torch.Tensor, u: torch.Tensor, v: torch.Tensor):
-        u = u.flatten()
-        x1, x2 = x[0], x[1]
-        dx1 = x2 + u[0]
-        dx2 = self.mu * (1 - x1**2) * x2 - x1 + u[1]
+        x1, x2 = x[..., 0], x[..., 1]
+        dx1 = x2 + u[..., 0]
+        dx2 = self.mu * (1 - x1**2) * x2 - x1 + u[..., 1]
 
         x1_next = x1 + self.dt * dx1
         x2_next = x2 + self.dt * dx2
-        return self._apply_support(x, torch.stack([x1_next, x2_next]) + v.flatten())
+        x_next = torch.stack([x1_next, x2_next], dim=-1) + v.reshape_as(x)
+        return self._apply_support(x, x_next)
 
 
 class ControlledCartPole(ControllableStochasticSystem, systems.CartPole):
@@ -796,7 +796,7 @@ class ControlledIcyRoadCar(ControllableStochasticSystem):
         for _ in range(self.substeps):
             state = state + h * self._derivatives(state, effective_u)
         # Optional independent additive Gaussian state noise (zero std disables it).
-        x_next = state + v[..., 2:] * self.additive_state_noise_std
+        x_next = state + v[..., 2:] * self.additive_state_noise_std.to(device=v.device, dtype=v.dtype)
         return self._apply_support(x, x_next)
 
     def forward(self, x: torch.Tensor, u: torch.Tensor):
