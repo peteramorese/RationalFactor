@@ -263,3 +263,4 @@ def test_moment_encoder_matches_numerical_moments_and_invariances():
     for param in p_train.parameters():
         assert param.grad is not None and torch.isfinite(param.grad).all()
     assert any(param.grad is not None and param.grad.abs().sum() > 0 for param in encoder.parameters())
+

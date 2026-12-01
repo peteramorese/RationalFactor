@@ -260,3 +260,35 @@ def test_center_psi_on_belief_mean_shifts_output_means():
         b_cent.norm_constant().reciprocal().squeeze(),
         torch.tensor(1., dtype=DTYPE), atol=5e-12, rtol=5e-12,
     )
+
+
+def test_neural_multi_parameters_shared_network_and_single_forward():
+    from rational_factor.models.parameters import NeuralMultiParameters, NeuralParameters
+
+    model, belief = setup(dim=2, encoder_type=MomentEncoder)
+    assert isinstance(model.parameter_net, NeuralMultiParameters)
+    assert isinstance(model.parameter_net, NeuralParameters)
+    # All four parameter heads share the single NeuralMultiParameters module.
+    for provider in (model.a, model.psi.params()[0], model.psi.params()[1], model.B._values):
+        assert provider.parameter_modules() == [model.parameter_net]
+
+    calls = 0
+    orig_call = NeuralParameters.__call__
+
+    def counted_call(self, **context):
+        nonlocal calls
+        if self is model.parameter_net:
+            calls += 1
+        return orig_call(self, **context)
+
+    NeuralParameters.__call__ = counted_call
+    try:
+        u = action(.3, -.2)
+        _ = model.propagate(belief, u)
+        assert calls == 1
+        xs = torch.randn(4, 2, dtype=DTYPE)
+        _ = model.log_density(xs + 0.1, conditioner=xs, action=u.expand(4, -1), belief=belief)
+        assert calls == 2
+    finally:
+        NeuralParameters.__call__ = orig_call
+

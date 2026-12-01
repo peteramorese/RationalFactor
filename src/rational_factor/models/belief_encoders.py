@@ -141,14 +141,14 @@ class InnerProductEncoder(_GaussianFeatureEncoder):
         )
 
     def features(self, belief: DensityModel) -> torch.Tensor:
-        """Return the analytical (1, p) feature vector before the MLP."""
+        """Return the analytical (batch, p) feature matrix before the MLP."""
         belief = self._gaussian_belief(belief)
         omega3 = self.xi.Omega3(belief.phi, belief.psi)
         a = self._coefficients(belief.a)
         c = self._coefficients(belief.c)
         features = torch.einsum("bpij,bi,bj->bp", omega3, a, c)
         if belief.is_auto_normalized():
-            features = features * belief.norm_constant()
+            features = features * belief.norm_constant().reshape(-1, 1)
         return features
 
     def encode(self, belief: DensityModel) -> torch.Tensor:

@@ -125,7 +125,11 @@ class Basis:
         return self._n_basis
     
     def dtype_device(self):
-        return self._params[0]().dtype, self._params[0]().device
+        p = self._params[0]
+        if hasattr(p, "dtype_device"):
+            return p.dtype_device()
+        val = p()
+        return val.dtype, val.device
 
     def normalized(self):
         raise NotImplementedError("normalized is not implemented for this basis function")

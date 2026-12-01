@@ -649,8 +649,10 @@ class LinearFF(DensityModel):
         tol = self.numerical_tolerance
         a = as_vector(self.a(), numerical_tolerance=tol)
         c = as_vector(self.c(), numerical_tolerance=tol)
-        phi_x = as_vector(self.phi(x), numerical_tolerance=tol)
-        psi_x = as_vector(self.psi(x), numerical_tolerance=tol)
+        phi_raw = self.phi(x)
+        psi_raw = phi_raw if self.psi is self.phi else self.psi(x)
+        phi_x = as_vector(phi_raw, numerical_tolerance=tol)
+        psi_x = as_vector(psi_raw, numerical_tolerance=tol)
         g_sum = (a * phi_x).sum().clamp_min(0)
         h_sum = (c * psi_x).sum().clamp_min(0)
         # Avoid a coarse numerical_tolerance floor when taking the logarithm.

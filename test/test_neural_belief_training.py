@@ -261,3 +261,41 @@ def test_horizon_curriculum_weight_decay_and_cosine_lr():
     with pytest.raises(ValueError, match="lr_min_factor"):
         train_neural_belief_lrff(belief, model, data, horizon=2, epochs=1, lr_min_factor=0.0, input_density=flow)
 
+
+def test_importance_resampling_and_hard_threshold_reweight():
+    from motion_planning.train import NeuralBeliefLRFFTrainer, threshold_importance_weights
+
+    w = torch.tensor([0.01, 0.04, 0.15, 0.30, 0.50], dtype=DTYPE)
+    idx, w_kept = threshold_importance_weights(w, 0.10)
+    assert idx.tolist() == [2, 3, 4]
+    torch.testing.assert_close(w_kept.sum(), torch.tensor(1.0, dtype=DTYPE), atol=1e-12, rtol=1e-12)
+    # Fallback to argmax if threshold exceeds all weights.
+    idx_hi, w_hi = threshold_importance_weights(w, 0.99)
+    assert idx_hi.tolist() == [4] and float(w_hi.item()) == 1.0
+
+    torch.manual_seed(23)
+    belief = make_belief()
+    data = synthetic_data(64)
+    flow, _ = fit_state_density_flow(data[1], epochs=2, batch_size=32, num_layers=2, hidden_features=12)
+
+    # Hard threshold + reweight_every=0 (once per epoch)
+    m_thr = make_model()
+    trainer_thr = (
+        NeuralBeliefLRFFTrainer(belief, m_thr, data, horizon=2, input_density=flow)
+        .set_weight_threshold(1e-3)
+        .set_reweight_every(0)
+    )
+    res_thr = trainer_thr.train(epochs=2, batch_size=16, n_rollouts=2)
+    assert len(res_thr.losses) == 2 and all(math.isfinite(v) for v in res_thr.losses)
+
+    # Importance resampling + reweight_every=2
+    m_res = make_model()
+    trainer_res = (
+        NeuralBeliefLRFFTrainer(belief, m_res, data, horizon=2, input_density=flow)
+        .set_importance_resampling(True)
+        .set_reweight_every(2)
+    )
+    res_imp = trainer_res.train(epochs=2, batch_size=16, n_rollouts=2)
+    assert len(res_imp.losses) == 2 and all(math.isfinite(v) for v in res_imp.losses)
+
+

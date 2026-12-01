@@ -1,6 +1,7 @@
 figures/
 benchmark_data/
 logs/
+models/
 slurm_batch.sh
 .vscode/
 

@@ -1,7 +1,8 @@
+import math
 import torch
 import itertools
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 from rational_factor.models.structured_matrices import (
     DenseMatrix,
@@ -570,6 +571,10 @@ class NeuralParameters(MLP, Parameters):
             out = self.epsilon + torch.nn.functional.softplus(out)
         return out
 
+    def dtype_device(self):
+        p = next(self.parameters())
+        return p.dtype, p.device
+
     def is_trainable(self) -> bool:
         return True
 
@@ -578,3 +583,123 @@ class NeuralParameters(MLP, Parameters):
 
     def parameter_modules(self) -> list[torch.nn.Module]:
         return [self]
+
+
+class _NeuralMultiParameterHead(Parameters):
+    """Lightweight :class:`Parameters` view into one named head of :class:`NeuralMultiParameters`."""
+
+    def __init__(self, parent: "NeuralMultiParameters", name: str, shape: tuple[int, ...]):
+        super().__init__(shape=shape, batch_shape=parent.batch_shape())
+        self._parent = parent
+        self._name = name
+
+    def __call__(self, **context) -> torch.Tensor:
+        flat = self._parent.eval_flat(**context)
+        return self._parent._extract_head(flat, self._name, context)
+
+    def dtype_device(self):
+        return self._parent.dtype_device()
+
+    def parameters(self, recurse: bool = True):
+        return self._parent.parameters(recurse=recurse)
+
+    def is_trainable(self) -> bool:
+        return True
+
+    def is_module(self) -> bool:
+        return False
+
+    def parameter_modules(self) -> list[torch.nn.Module]:
+        return [self._parent]
+
+
+class NeuralMultiParameters(NeuralParameters):
+    """Single shared :class:`NeuralParameters` MLP producing multiple named heads.
+
+    ``heads`` maps each head name to either a shape (``int | Sequence[int]``)
+    or a dict with ``shape`` and optional ``positive`` (bool, default False),
+    ``epsilon`` (float, default 0.0), and ``shift_key`` (str | None, default None).
+
+    Calling ``multi(**context)`` evaluates the shared MLP once and returns a dict
+    of shaped head tensors. Use ``multi.head(name)`` (or ``multi[name]``) to get
+    a :class:`Parameters` provider for a single head; passing the cached flat
+    output under ``multi.cache_key`` in ``context`` lets all heads share a single
+    MLP forward pass.
+    """
+
+    def __init__(
+        self,
+        in_features: int | Sequence[int],
+        heads: Mapping[str, int | Sequence[int] | Mapping[str, object]],
+        batch_shape: tuple[int, ...] = (1,),
+        context_key: str = "action",
+        cache_key: str | None = None,
+        hidden_features: int = 128,
+        num_hidden_layers: int = 2,
+        activation=torch.nn.Tanh,
+        zero_init_last: bool = True,
+    ):
+        if not heads:
+            raise ValueError("NeuralMultiParameters requires at least one head")
+        specs: dict[str, tuple[int, int, tuple[int, ...], bool, float, str | None]] = {}
+        offset = 0
+        for name, spec in heads.items():
+            if isinstance(spec, Mapping):
+                raw_shape = spec["shape"]
+                positive = bool(spec.get("positive", False))
+                epsilon = float(spec.get("epsilon", 0.0))
+                shift_key = spec.get("shift_key", None)
+            else:
+                raw_shape = spec
+                positive = False
+                epsilon = 0.0
+                shift_key = None
+            shape = (int(raw_shape),) if isinstance(raw_shape, int) else tuple(int(d) for d in raw_shape)
+            if not shape or any(d <= 0 for d in shape):
+                raise ValueError(f"head {name!r} must have positive shape dimensions, got {shape}")
+            size = math.prod(shape)
+            specs[name] = (offset, offset + size, shape, positive, epsilon, shift_key)
+            offset += size
+
+        super().__init__(
+            in_features=in_features,
+            out_features=offset,
+            batch_shape=batch_shape,
+            context_key=context_key,
+            hidden_features=hidden_features,
+            num_hidden_layers=num_hidden_layers,
+            activation=activation,
+            zero_init_last=zero_init_last,
+            positive=False,
+            epsilon=0.0,
+        )
+        self._head_specs = specs
+        self.cache_key = cache_key or f"_neural_multi_cache_{id(self)}"
+
+    def eval_flat(self, **context) -> torch.Tensor:
+        if self.cache_key in context:
+            return context[self.cache_key]
+        return NeuralParameters.__call__(self, **context)
+
+    def _extract_head(self, flat: torch.Tensor, name: str, context: dict) -> torch.Tensor:
+        start, end, shape, positive, epsilon, shift_key = self._head_specs[name]
+        val = flat[..., start:end].reshape(*flat.shape[:-1], *shape)
+        if positive:
+            val = epsilon + torch.nn.functional.softplus(val)
+        if shift_key is not None and context.get(shift_key) is not None:
+            val = val + context[shift_key].unsqueeze(-1)
+        return val
+
+    def __call__(self, **context) -> dict[str, torch.Tensor]:
+        flat = self.eval_flat(**context)
+        return {name: self._extract_head(flat, name, context) for name in self._head_specs}
+
+    def head(self, name: str) -> _NeuralMultiParameterHead:
+        if name not in self._head_specs:
+            raise KeyError(f"unknown head {name!r}; available: {list(self._head_specs)}")
+        _, _, shape, _, _, _ = self._head_specs[name]
+        return _NeuralMultiParameterHead(self, name, shape)
+
+    def __getitem__(self, name: str) -> _NeuralMultiParameterHead:
+        return self.head(name)
+

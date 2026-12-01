@@ -6,6 +6,7 @@ from rational_factor.models.density_model import DensityModel, MarkovTransitionM
 from rational_factor.models.parameters import (
     DenseMatrixParameters,
     FixedParameters,
+    NeuralMultiParameters,
     NeuralParameters,
     Parameters,
     RowStochasticDenseMatrixParameters,
@@ -77,7 +78,11 @@ def _basis_at_context(basis: Basis, **context: torch.Tensor) -> Basis:
     tensors (still attached to the controller graph), do not ``detach``.
     Static (non-neural) bases are returned directly.
     """
-    if not any(isinstance(p, NeuralParameters) for p in basis.params()):
+    if not any(
+        isinstance(m, NeuralParameters)
+        for p in basis.params()
+        for m in p.parameter_modules()
+    ):
         return basis
     materialized = []
     for p in basis.params():
@@ -295,27 +300,6 @@ class NeuralActionLRFF(MarkovDecisionProcess, LinearRFF):
         )
 
 
-class _ShiftedNeuralParameters(NeuralParameters):
-    """NeuralParameters that adds a context-supplied shift tensor to its output.
-
-    Used by :class:`NeuralBeliefLRFF` when ``center_psi_on_belief_mean=True``
-    so the network predicts basis offsets relative to the incoming belief mean
-    ``E_b[x]`` rather than absolute world coordinates.
-    """
-
-    def __init__(self, *args, shift_key: str = "belief_mean", **kwargs):
-        super().__init__(*args, **kwargs)
-        self.shift_key = shift_key
-
-    def __call__(self, **context) -> torch.Tensor:
-        out = super().__call__(**context)
-        shift = context.get(self.shift_key)
-        if shift is not None:
-            # out has shape (batch, features, n_basis); shift has shape (1, features).
-            out = out + shift.unsqueeze(-1)
-        return out
-
-
 class NeuralBeliefLRFF(MarkovDecisionProcess, BeliefConditionedRFF):
     r"""Belief- and action-conditioned linear RFF with exact belief propagation.
 
@@ -381,33 +365,40 @@ class NeuralBeliefLRFF(MarkovDecisionProcess, BeliefConditionedRFF):
         context_key = "belief_action"
         shift_key = "belief_mean"
 
-        def neural(out_shape, *, positive=False, epsilon=0.0, shifted=False):
-            cls = _ShiftedNeuralParameters if shifted else NeuralParameters
-            extra = {"shift_key": shift_key} if shifted else {}
-            return cls(
-                in_features=context_features,
-                out_features=out_shape,
-                batch_shape=(1,),
-                context_key=context_key,
-                hidden_features=hidden_features,
-                num_hidden_layers=num_hidden_layers,
-                activation=activation,
-                zero_init_last=zero_init_last,
-                positive=positive,
-                epsilon=epsilon,
-                **extra,
-            )
+        parameter_net = NeuralMultiParameters(
+            in_features=context_features,
+            heads={
+                "a": {"shape": (n_g_basis,), "positive": True},
+                "psi_mean": {
+                    "shape": (features, n_psi_basis),
+                    "shift_key": shift_key if center_psi_on_belief_mean else None,
+                },
+                "psi_std": {
+                    "shape": (features, n_psi_basis),
+                    "positive": True,
+                    "epsilon": min_std,
+                },
+                "B": {"shape": (n_g_basis, n_psi_basis)},
+            },
+            batch_shape=(1,),
+            context_key=context_key,
+            hidden_features=hidden_features,
+            num_hidden_layers=num_hidden_layers,
+            activation=activation,
+            zero_init_last=zero_init_last,
+        )
 
-        a = neural((n_g_basis,), positive=True)
+        a = parameter_net.head("a")
         psi = SeparableGaussianBasis(
-            neural((features, n_psi_basis), shifted=bool(center_psi_on_belief_mean)),
-            neural((features, n_psi_basis), positive=True, epsilon=min_std),
+            parameter_net.head("psi_mean"),
+            parameter_net.head("psi_std"),
         )
         phi = psi
-        B = RowStochasticDenseMatrixParameters(neural((n_g_basis, n_psi_basis)))
+        B = RowStochasticDenseMatrixParameters(parameter_net.head("B"))
         BeliefConditionedRFF.__init__(
             self, a, phi, psi, B, numerical_tolerance=numerical_tolerance
         )
+        self.parameter_net = parameter_net
         self.encoder = encoder
         self.action_features = action_features
         self.encoding_dim = encoding_dim
@@ -452,6 +443,7 @@ class NeuralBeliefLRFF(MarkovDecisionProcess, BeliefConditionedRFF):
         if self.center_psi_on_belief_mean:
             mean, _ = linear_ff_moments(belief)
             out[self._shift_key] = mean.to(dtype=dtype, device=device)
+        out[self.parameter_net.cache_key] = self.parameter_net.eval_flat(**out)
         return out
 
     def log_density(self, xp: torch.Tensor, *, conditioner: torch.Tensor,
