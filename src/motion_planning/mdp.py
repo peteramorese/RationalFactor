@@ -6,6 +6,7 @@ from rational_factor.models.density_model import DensityModel, MarkovTransitionM
 from rational_factor.models.parameters import (
     DenseMatrixParameters,
     FixedParameters,
+    NeuralMultiParameters,
     NeuralParameters,
     Parameters,
     RowStochasticDenseMatrixParameters,
@@ -18,7 +19,7 @@ from rational_factor.models.factor_forms import (
     QuadraticRFF,
 )
 from rational_factor.models.basis_functions import Basis, BetaBasis, SeparableGaussianBasis, GaussianKernelBasis
-from rational_factor.models.belief_encoders import BeliefEncoder
+from rational_factor.models.belief_encoders import BeliefEncoder, linear_ff_moments
 from rational_factor.models.structured_matrices import DenseMatrix, as_matrix
 from rational_factor.models.structured_vectors import as_vector
 from rational_factor.tools.set import Hyperrectangle
@@ -75,7 +76,14 @@ def _basis_at_context(basis: Basis, **context: torch.Tensor) -> Basis:
     ``QuadraticFF`` must evaluate without that context. Same pattern as wrapping
     propagated coefficients in ``FixedParameters(cp)``: store the evaluated
     tensors (still attached to the controller graph), do not ``detach``.
+    Static (non-neural) bases are returned directly.
     """
+    if not any(
+        isinstance(m, NeuralParameters)
+        for p in basis.params()
+        for m in p.parameter_modules()
+    ):
+        return basis
     materialized = []
     for p in basis.params():
         vals = p(**context)
@@ -297,10 +305,18 @@ class NeuralBeliefLRFF(MarkovDecisionProcess, BeliefConditionedRFF):
 
     The input reference density ``g_in(x) = belief.a @ belief.phi(x)`` and
     input basis come *only* from the supplied LinearFF belief. The trainable
-    network conditions the output ``g_out(y) = a(context) @ phi(y; context)``,
-    output basis ``psi(y; context)``, and row-stochastic ``B(context)`` on
-    ``context = [encode(belief), action]``. BeliefConditionedRFF constructs
+    network conditions the output basis ``psi(y; context)`` (shared as
+    ``phi = psi`` for ``g_out(y) = a(context) @ psi(y; context)``), its
+    independent coefficients ``a(context)``, and row-stochastic ``B(context)``
+    on ``context = [encode(belief), action]``. BeliefConditionedRFF constructs
     a nonnegative, exactly normalized conditional transition from these.
+
+    Sharing ``phi = psi`` ties the next step's conditioner basis directly to the
+    output basis trained by the conditional likelihood, while keeping ``a``
+    independently conditioned on the belief encoding and action. When
+    ``center_psi_on_belief_mean=True`` (the default), the output basis means
+    are parameterized residually as ``E_belief[x] + delta(context)`` so ``psi``
+    stays centered on translating beliefs.
 
     A single action applies to the whole belief during propagation (including
     restricted propagation). For conditional log likelihood, different rows
@@ -316,7 +332,7 @@ class NeuralBeliefLRFF(MarkovDecisionProcess, BeliefConditionedRFF):
         action_features: int,
         encoder: BeliefEncoder,
         n_g_basis: int,
-        n_psi_basis: int,
+        n_psi_basis: int | None = None,
         *,
         hidden_features: int = 128,
         num_hidden_layers: int = 2,
@@ -324,6 +340,7 @@ class NeuralBeliefLRFF(MarkovDecisionProcess, BeliefConditionedRFF):
         zero_init_last: bool = False,
         min_std: float = 1e-3,
         numerical_tolerance: float = 1e-20,
+        center_psi_on_belief_mean: bool = True,
     ):
         if not isinstance(encoder, BeliefEncoder):
             raise TypeError("encoder must be a BeliefEncoder")
@@ -332,47 +349,64 @@ class NeuralBeliefLRFF(MarkovDecisionProcess, BeliefConditionedRFF):
         encoding_dim = getattr(encoder, "encoding_dim", None)
         if not isinstance(encoding_dim, int) or encoding_dim <= 0:
             raise ValueError("encoder must provide a positive encoding_dim")
+        if n_psi_basis is None:
+            n_psi_basis = n_g_basis
         if features <= 0 or action_features <= 0 or n_g_basis <= 0 or n_psi_basis <= 0:
             raise ValueError("features, action_features, and basis sizes must be positive")
+        if n_psi_basis != n_g_basis:
+            raise ValueError(
+                "NeuralBeliefLRFF shares the output phi and psi bases, "
+                f"so n_g_basis ({n_g_basis}) must equal n_psi_basis ({n_psi_basis})"
+            )
         if min_std <= 0:
             raise ValueError("min_std must be positive")
 
         context_features = encoding_dim + action_features
         context_key = "belief_action"
+        shift_key = "belief_mean"
 
-        def neural(out_shape, *, positive=False, epsilon=0.0):
-            return NeuralParameters(
-                in_features=context_features,
-                out_features=out_shape,
-                batch_shape=(1,),
-                context_key=context_key,
-                hidden_features=hidden_features,
-                num_hidden_layers=num_hidden_layers,
-                activation=activation,
-                zero_init_last=zero_init_last,
-                positive=positive,
-                epsilon=epsilon,
-            )
-
-        a = neural((n_g_basis,), positive=True)
-        phi = SeparableGaussianBasis(
-            neural((features, n_g_basis)),
-            neural((features, n_g_basis), positive=True, epsilon=min_std),
+        parameter_net = NeuralMultiParameters(
+            in_features=context_features,
+            heads={
+                "a": {"shape": (n_g_basis,), "positive": True},
+                "psi_mean": {
+                    "shape": (features, n_psi_basis),
+                    "shift_key": shift_key if center_psi_on_belief_mean else None,
+                },
+                "psi_std": {
+                    "shape": (features, n_psi_basis),
+                    "positive": True,
+                    "epsilon": min_std,
+                },
+                "B": {"shape": (n_g_basis, n_psi_basis)},
+            },
+            batch_shape=(1,),
+            context_key=context_key,
+            hidden_features=hidden_features,
+            num_hidden_layers=num_hidden_layers,
+            activation=activation,
+            zero_init_last=zero_init_last,
         )
+
+        a = parameter_net.head("a")
         psi = SeparableGaussianBasis(
-            neural((features, n_psi_basis)),
-            neural((features, n_psi_basis), positive=True, epsilon=min_std),
+            parameter_net.head("psi_mean"),
+            parameter_net.head("psi_std"),
         )
-        B = RowStochasticDenseMatrixParameters(neural((n_g_basis, n_psi_basis)))
+        phi = psi
+        B = RowStochasticDenseMatrixParameters(parameter_net.head("B"))
         BeliefConditionedRFF.__init__(
             self, a, phi, psi, B, numerical_tolerance=numerical_tolerance
         )
+        self.parameter_net = parameter_net
         self.encoder = encoder
         self.action_features = action_features
         self.encoding_dim = encoding_dim
         self.n_g_basis = n_g_basis
         self.n_psi_basis = n_psi_basis
+        self.center_psi_on_belief_mean = bool(center_psi_on_belief_mean)
         self._context_key = context_key
+        self._shift_key = shift_key
 
     def _condition(self, belief: DensityModel, action: torch.Tensor,
                    n_data: int | None = None) -> dict[str, torch.Tensor]:
@@ -405,7 +439,12 @@ class NeuralBeliefLRFF(MarkovDecisionProcess, BeliefConditionedRFF):
             )
         embedding = embedding.to(dtype=dtype, device=device)
         context = torch.cat((embedding.expand(action.shape[0], -1), action), dim=-1)
-        return {self._context_key: context}
+        out = {self._context_key: context}
+        if self.center_psi_on_belief_mean:
+            mean, _ = linear_ff_moments(belief)
+            out[self._shift_key] = mean.to(dtype=dtype, device=device)
+        out[self.parameter_net.cache_key] = self.parameter_net.eval_flat(**out)
+        return out
 
     def log_density(self, xp: torch.Tensor, *, conditioner: torch.Tensor,
                     action: torch.Tensor, belief: LinearFF):
@@ -427,11 +466,12 @@ class NeuralBeliefLRFF(MarkovDecisionProcess, BeliefConditionedRFF):
         # The output belief must be independent of any future action/encoding
         # arguments. Store the *evaluated* tensors, not the neural providers.
         # FixedParameters does not detach, preserving multi-step gradients.
+        output_basis = _basis_at_context(self.psi, **context)
         return LinearFF(
             FixedParameters(self.a(**context)),
-            _basis_at_context(self.phi, **context),
+            output_basis,
             FixedParameters(cp),
-            _basis_at_context(self.psi, **context),
+            output_basis,
             numerical_tolerance=belief.numerical_tolerance,
             renormalize_h=False,
             register_modules=False,

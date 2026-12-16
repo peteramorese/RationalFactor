@@ -125,7 +125,11 @@ class Basis:
         return self._n_basis
     
     def dtype_device(self):
-        return self._params[0]().dtype, self._params[0]().device
+        p = self._params[0]
+        if hasattr(p, "dtype_device"):
+            return p.dtype_device()
+        val = p()
+        return val.dtype, val.device
 
     def normalized(self):
         raise NotImplementedError("normalized is not implemented for this basis function")
@@ -449,7 +453,10 @@ class SeparableGaussianBasis(SeparableBasis, NonnegativeBasis):
         assert isinstance(other, SeparableGaussianBasis), "other must be SeparableGaussianBasis"
         assert self.dim() == other.dim(), "Basis functions must have the same dimension"
         mu1, std1 = self.means_stds(**context)
-        mu2, std2 = other.means_stds(**context)
+        if other is self:
+            mu2, std2 = mu1, std1
+        else:
+            mu2, std2 = other.means_stds(**context)
         mu1, std1, mu2, std2 = self._align_param_tensors(mu1, std1, mu2, std2)
         lows_b, highs_b = self._gram_domain_bounds(domain, mu1)
         log_val = GaussianGram.log_gram((mu1, mu2), (std1, std2), lows=lows_b, highs=highs_b)

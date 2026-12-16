@@ -285,7 +285,7 @@ if __name__ == "__main__":
     ###
     use_gpu = torch.cuda.is_available()
     dtype = torch.float64
-    n_basis = 500
+    n_basis = 200
     gaussian_std_epsilon = 1e-3
     hidden_features = 64
     num_hidden_layers = 2
@@ -301,7 +301,7 @@ if __name__ == "__main__":
         "lr_weights": 5e-2,
     }
     init_params = {
-        "epochs": 100,
+        "epochs": 50,
         "coeff_iterations": 8,
         "lr_coeffs": 1e-2,
         "basis_iterations": 2,

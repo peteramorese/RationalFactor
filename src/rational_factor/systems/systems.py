@@ -114,7 +114,7 @@ class KinematicUnicycle(DiscreteTimeStochasticSystem):
         # torch.sinc(z) = sin(pi*z) / (pi*z), including the limit at zero.
         chord = self.speed * self.dt * torch.sinc(dtheta / (2.0 * math.pi))
         mid_angle = theta + 0.5 * dtheta
-        noise_xy = v[..., 1:] * self.position_noise_std
+        noise_xy = v[..., 1:] * self.position_noise_std.to(device=v.device, dtype=v.dtype)
         x_next = torch.stack([
             x[..., 0] + chord * torch.cos(mid_angle) + noise_xy[..., 0],
             x[..., 1] + chord * torch.sin(mid_angle) + noise_xy[..., 1],

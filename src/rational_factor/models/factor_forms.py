@@ -322,8 +322,11 @@ class BeliefConditionedRFF(LinearRFF):
         x = conditioner
         tol = self.numerical_tolerance
         phi_x = as_vector(belief.phi(x), numerical_tolerance=tol)
-        phi_xp = as_vector(self.phi(xp, **context), numerical_tolerance=tol)
         psi_xp = as_vector(self.psi(xp, **context), numerical_tolerance=tol)
+        phi_xp = (
+            psi_xp if self.phi is self.psi
+            else as_vector(self.phi(xp, **context), numerical_tolerance=tol)
+        )
         g_in = (a_in * phi_x).sum().clamp_min(0)
         g_out = (a_out * phi_xp).sum().clamp_min(0)
         f = (phi_x * (a_scaled * B.matvec(psi_xp.to_dense() / q.to_dense()))).sum().clamp_min(0)
@@ -646,8 +649,10 @@ class LinearFF(DensityModel):
         tol = self.numerical_tolerance
         a = as_vector(self.a(), numerical_tolerance=tol)
         c = as_vector(self.c(), numerical_tolerance=tol)
-        phi_x = as_vector(self.phi(x), numerical_tolerance=tol)
-        psi_x = as_vector(self.psi(x), numerical_tolerance=tol)
+        phi_raw = self.phi(x)
+        psi_raw = phi_raw if self.psi is self.phi else self.psi(x)
+        phi_x = as_vector(phi_raw, numerical_tolerance=tol)
+        psi_x = as_vector(psi_raw, numerical_tolerance=tol)
         g_sum = (a * phi_x).sum().clamp_min(0)
         h_sum = (c * psi_x).sum().clamp_min(0)
         # Avoid a coarse numerical_tolerance floor when taking the logarithm.

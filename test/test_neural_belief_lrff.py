@@ -7,6 +7,7 @@ from motion_planning.mdp import NeuralBeliefLRFF
 from rational_factor.models.basis_functions import SeparableGaussianBasis
 from rational_factor.models.belief_encoders import (
     EvaluationEncoder, InnerProductEncoder, FactorFormInnerProductEncoder,
+    MomentEncoder, linear_ff_moments,
 )
 from rational_factor.models.factor_forms import LinearFF
 from rational_factor.models.parameters import FixedParameters, TrainableParameters
@@ -24,7 +25,8 @@ def basis(means, std=0.8, trainable=False):
     return SeparableGaussianBasis(wrap(mean), FixedParameters(torch.full_like(mean, std)))
 
 
-def setup(dim=1, encoder_type=EvaluationEncoder, *, trainable_input=False):
+def setup(dim=1, encoder_type=EvaluationEncoder, *, trainable_input=False,
+          center_psi_on_belief_mean=True):
     torch.manual_seed(41)
     if dim == 1:
         g_centers = [[-1.], [1.1]]
@@ -35,14 +37,19 @@ def setup(dim=1, encoder_type=EvaluationEncoder, *, trainable_input=False):
     if encoder_type is EvaluationEncoder:
         encoder = encoder_type(dim, n_points=4, encoding_dim=6,
                                hidden_features=12, num_hidden_layers=1)
+    elif encoder_type is MomentEncoder:
+        encoder = encoder_type(dim, encoding_dim=6,
+                               hidden_features=12, num_hidden_layers=1)
     else:
         encoder = encoder_type(dim, n_basis=4, encoding_dim=6,
                                hidden_features=12, num_hidden_layers=1)
     model = NeuralBeliefLRFF(
         features=dim, action_features=2, encoder=encoder,
-        n_g_basis=2, n_psi_basis=3, hidden_features=16,
+        n_g_basis=2, n_psi_basis=2, hidden_features=16,
         num_hidden_layers=1,
+        center_psi_on_belief_mean=center_psi_on_belief_mean,
     ).double()
+    assert model.phi is model.psi
     belief = LinearFF(
         FixedParameters(torch.tensor([[.35, .65]], dtype=DTYPE)),
         basis(g_centers, trainable=trainable_input),
@@ -58,7 +65,7 @@ def action(a, b=0.2):
 
 
 @pytest.mark.parametrize('encoder_type', [
-    EvaluationEncoder, InnerProductEncoder, FactorFormInnerProductEncoder,
+    EvaluationEncoder, InnerProductEncoder, FactorFormInnerProductEncoder, MomentEncoder,
 ])
 def test_encoders_and_two_step_propagation(encoder_type):
     model, belief = setup(encoder_type=encoder_type)
@@ -71,6 +78,7 @@ def test_encoders_and_two_step_propagation(encoder_type):
         )
         assert not candidate.is_auto_normalized()
         assert isinstance(candidate.a, FixedParameters)
+        assert candidate.phi is candidate.psi
         assert all(isinstance(p, FixedParameters) for p in candidate.phi.params())
         assert all(isinstance(p, FixedParameters) for p in candidate.psi.params())
         assert all(p().shape[0] == 1 for p in candidate.phi.params())
@@ -234,3 +242,53 @@ def test_state_dict_preserves_neural_parameter_heads_and_encoder():
     after = new_model.log_density(inputs + .2, conditioner=inputs,
                                   action=action(.4), belief=belief)
     torch.testing.assert_close(before, after, atol=1e-12, rtol=1e-12)
+
+
+def test_center_psi_on_belief_mean_shifts_output_means():
+    centered, belief = setup(dim=2, encoder_type=MomentEncoder, center_psi_on_belief_mean=True)
+    uncentered, _ = setup(dim=2, encoder_type=MomentEncoder, center_psi_on_belief_mean=False)
+    uncentered.load_state_dict(centered.state_dict())
+    u = action(.3, -.2)
+    b_cent = centered.propagate(belief, u)
+    b_unc = uncentered.propagate(belief, u)
+    mu_cent, s_cent = b_cent.psi.means_stds()
+    mu_unc, s_unc = b_unc.psi.means_stds()
+    b_mean, _ = linear_ff_moments(belief)
+    torch.testing.assert_close(mu_cent, mu_unc + b_mean.unsqueeze(-1), atol=1e-12, rtol=1e-12)
+    torch.testing.assert_close(s_cent, s_unc, atol=1e-12, rtol=1e-12)
+    torch.testing.assert_close(
+        b_cent.norm_constant().reciprocal().squeeze(),
+        torch.tensor(1., dtype=DTYPE), atol=5e-12, rtol=5e-12,
+    )
+
+
+def test_neural_multi_parameters_shared_network_and_single_forward():
+    from rational_factor.models.parameters import NeuralMultiParameters, NeuralParameters
+
+    model, belief = setup(dim=2, encoder_type=MomentEncoder)
+    assert isinstance(model.parameter_net, NeuralMultiParameters)
+    assert isinstance(model.parameter_net, NeuralParameters)
+    # All four parameter heads share the single NeuralMultiParameters module.
+    for provider in (model.a, model.psi.params()[0], model.psi.params()[1], model.B._values):
+        assert provider.parameter_modules() == [model.parameter_net]
+
+    calls = 0
+    orig_call = NeuralParameters.__call__
+
+    def counted_call(self, **context):
+        nonlocal calls
+        if self is model.parameter_net:
+            calls += 1
+        return orig_call(self, **context)
+
+    NeuralParameters.__call__ = counted_call
+    try:
+        u = action(.3, -.2)
+        _ = model.propagate(belief, u)
+        assert calls == 1
+        xs = torch.randn(4, 2, dtype=DTYPE)
+        _ = model.log_density(xs + 0.1, conditioner=xs, action=u.expand(4, -1), belief=belief)
+        assert calls == 2
+    finally:
+        NeuralParameters.__call__ = orig_call
+
