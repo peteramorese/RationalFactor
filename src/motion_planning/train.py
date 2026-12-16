@@ -23,11 +23,14 @@ from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
 from motion_planning.mdp import NeuralBeliefLRFF
-from normalizing_flow.composite_model import CompositeDensityModel
+from normalizing_flow.composite_model import CompositeConditionalModel, CompositeDensityModel
+from normalizing_flow.transforms import SeparableAffineTransform
+from rational_factor.models.basis_functions import SeparableGaussianBasis
 from rational_factor.models.density_model import DensityModel
 from rational_factor.models.distributions import Gaussian
 from rational_factor.models.factor_forms import LinearFF
 import rational_factor.models.loss as loss_fn
+from rational_factor.models.parameters import FixedParameters
 from rational_factor.models.train import Trainer, TrainingProgressBar, TrainingTimer
 
 
@@ -85,7 +88,7 @@ def fit_state_density_flow(
 
 @dataclass
 class BeliefLRFFTrainingResult:
-    model: NeuralBeliefLRFF
+    model: NeuralBeliefLRFF | CompositeConditionalModel
     input_density: DensityModel
     flow_losses: list[float]
     losses: list[float]
@@ -93,14 +96,58 @@ class BeliefLRFFTrainingResult:
     rollout_actions: list[torch.Tensor]
 
 
-def _validate_data(data, model: NeuralBeliefLRFF) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+def _affine_linear_ff(
+    belief: LinearFF, wrap: SeparableAffineTransform, *, inverse: bool = False
+) -> LinearFF:
+    """Push a separable-Gaussian LinearFF through ``z_i = scale_i x_i + shift_i``."""
+
+    def _map_basis(basis: SeparableGaussianBasis) -> SeparableGaussianBasis:
+        mu, std = basis.means_stds()
+        scale = wrap.scale.to(device=mu.device, dtype=mu.dtype).view(1, -1, 1)
+        shift = wrap.shift.to(device=mu.device, dtype=mu.dtype).view(1, -1, 1)
+        abs_scale = scale.abs().clamp_min(torch.finfo(mu.dtype).tiny)
+        if inverse:
+            return SeparableGaussianBasis(
+                FixedParameters((mu - shift) / scale),
+                FixedParameters(std / abs_scale),
+            )
+        return SeparableGaussianBasis(
+            FixedParameters(scale * mu + shift),
+            FixedParameters(abs_scale * std),
+        )
+
+    phi_t = _map_basis(belief.phi)
+    psi_t = phi_t if belief.phi is belief.psi else _map_basis(belief.psi)
+    return LinearFF(
+        FixedParameters(belief.a()),
+        phi_t,
+        FixedParameters(belief.c()),
+        psi_t,
+        numerical_tolerance=belief.numerical_tolerance,
+        renormalize_h=belief.is_auto_normalized(),
+        register_modules=False,
+    )
+
+
+def _inner_belief_lrff(model) -> tuple[NeuralBeliefLRFF, SeparableAffineTransform | None]:
+    if isinstance(model, NeuralBeliefLRFF):
+        return model, None
+    if isinstance(model, CompositeConditionalModel) and isinstance(model.base_density, NeuralBeliefLRFF):
+        if not isinstance(model.transform, SeparableAffineTransform):
+            raise TypeError("composite NeuralBeliefLRFF wraps must use SeparableAffineTransform")
+        return model.base_density, model.transform
+    raise TypeError("model must be NeuralBeliefLRFF or a separable-affine CompositeConditionalModel")
+
+
+def _validate_data(data, model) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     if not isinstance(data, (list, tuple)) or len(data) != 3:
         raise TypeError("data must be a (u, x, xp) tuple of tensors")
-    dtype, device = model.dtype_device()
+    inner, _ = _inner_belief_lrff(model)
+    dtype, device = inner.dtype_device()
     u, x, xp = (torch.as_tensor(part, device=device, dtype=dtype) for part in data)
-    if x.ndim != 2 or xp.shape != x.shape or x.shape[1] != model.features:
+    if x.ndim != 2 or xp.shape != x.shape or x.shape[1] != inner.features:
         raise ValueError("x and xp must have matching (N, features) shapes")
-    if u.ndim != 2 or u.shape != (x.shape[0], model.action_features):
+    if u.ndim != 2 or u.shape != (x.shape[0], inner.action_features):
         raise ValueError("u must have shape (N, action_features)")
     if x.shape[0] < 2 or not all(bool(torch.isfinite(a).all()) for a in (u, x, xp)):
         raise ValueError("transition data must have at least two finite samples")
@@ -220,7 +267,7 @@ class NeuralBeliefLRFFTrainer:
     def __init__(
         self,
         initial_belief: LinearFF,
-        model: NeuralBeliefLRFF,
+        model: NeuralBeliefLRFF | CompositeConditionalModel,
         data: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
         horizon: int,
         *,
@@ -239,9 +286,8 @@ class NeuralBeliefLRFFTrainer:
         input_density: DensityModel | None = None,
         verbose: bool = False,
     ):
-        if not isinstance(model, NeuralBeliefLRFF):
-            raise TypeError("model must be NeuralBeliefLRFF")
-        if not isinstance(initial_belief, LinearFF) or initial_belief.features != model.features:
+        inner, wrap = _inner_belief_lrff(model)
+        if not isinstance(initial_belief, LinearFF) or initial_belief.features != inner.features:
             raise TypeError("initial_belief must be a compatible LinearFF")
         if horizon < 1 or weight_batch_size < 1:
             raise ValueError("horizon and weight_batch_size must be positive")
@@ -254,11 +300,13 @@ class NeuralBeliefLRFFTrainer:
         if reweight_every < 0:
             raise ValueError("reweight_every must be nonnegative")
         u, x, xp = _validate_data(data, model)
-        if initial_belief.dtype_device() != model.dtype_device():
+        if initial_belief.dtype_device() != inner.dtype_device():
             raise ValueError("initial_belief and model must have the same dtype/device")
 
         self.initial_belief = initial_belief
         self.model = model
+        self.inner = inner
+        self.wrap = wrap
         self.u, self.x, self.xp = u, x, xp
         self.horizon = horizon
         self.prune_epsilon = prune_epsilon
@@ -360,7 +408,16 @@ class NeuralBeliefLRFFTrainer:
                             kept_idx, kept_w = self._filter_weights(w)
                             active.append((current, kept_idx, kept_w, 1))
                     if step_idx + 1 < active_horizon:
-                        current = self.model.propagate(current, actions[step_idx])
+                        if self.wrap is None:
+                            current = self.inner.propagate(current, actions[step_idx])
+                        else:
+                            current = _affine_linear_ff(
+                                self.inner.propagate(
+                                    _affine_linear_ff(current, self.wrap), actions[step_idx]
+                                ),
+                                self.wrap,
+                                inverse=True,
+                            )
 
         if init_active_count > 0:
             active.insert(
@@ -395,8 +452,9 @@ class NeuralBeliefLRFFTrainer:
         device, dtype = self.x.device, self.x.dtype
         batch_loss_val = torch.zeros((), device=device, dtype=dtype)
         for (belief, _, _, _), idx, w in zip(active, per_belief_idx, per_belief_w):
+            belief_in = belief if self.wrap is None else _affine_linear_ff(belief, self.wrap)
             step_loss = -(w * self.model.log_density(
-                self.xp[idx], conditioner=self.x[idx], action=self.u[idx], belief=belief,
+                self.xp[idx], conditioner=self.x[idx], action=self.u[idx], belief=belief_in,
             )).sum()
             step_loss.backward()
             batch_loss_val = batch_loss_val + step_loss.detach()
@@ -606,7 +664,7 @@ class NeuralBeliefLRFFTrainer:
 
 def train_neural_belief_lrff(
     initial_belief: LinearFF,
-    model: NeuralBeliefLRFF,
+    model: NeuralBeliefLRFF | CompositeConditionalModel,
     data: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
     horizon: int,
     *,

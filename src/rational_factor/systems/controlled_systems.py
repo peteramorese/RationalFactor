@@ -206,9 +206,12 @@ class ControlledCartPole(ControllableStochasticSystem, systems.CartPole):
         self.cov = covariance
 
     def next_state(self, x: torch.Tensor, u: torch.Tensor, v: torch.Tensor):
-        x_flat = x.flatten()
-        p, p_dot, theta, theta_dot = x_flat[0], x_flat[1], x_flat[2], x_flat[3]
-        force = u.flatten()[0]
+        squeeze = x.ndim == 1
+        x = x.reshape(-1, 4)
+        u = u.reshape(-1, 1)
+        v = v.reshape(-1, 4)
+        p, p_dot, theta, theta_dot = x[:, 0], x[:, 1], x[:, 2], x[:, 3]
+        force = u[:, 0]
 
         p_acc, theta_acc = self._accelerations(theta, theta_dot, force)
 
@@ -217,8 +220,11 @@ class ControlledCartPole(ControllableStochasticSystem, systems.CartPole):
         theta_next = theta + self.dt * theta_dot
         theta_dot_next = theta_dot + self.dt * theta_acc
 
-        x_next = torch.stack([p_next, p_dot_next, theta_next, theta_dot_next]) + v.flatten()
-        return self._apply_support(x_flat, x_next)
+        x_next = torch.stack(
+            [p_next, p_dot_next, theta_next, theta_dot_next], dim=-1
+        ) + v
+        out = self._apply_support(x, x_next)
+        return out.reshape(-1) if squeeze else out
 
 
 class ControlledPlanarQuadrotor(ControllableStochasticSystem, systems.PlanarQuadrotor):
@@ -332,15 +338,18 @@ class ControlledSecondOrderDubinsTrailer(
         self.sigma_speed_state = sigma_speed_state
 
     def next_state(self, x: torch.Tensor, u: torch.Tensor, v: torch.Tensor):
-        x = x.flatten()
-        u = u.flatten()
-        v = v.flatten()
-        px, py, theta_c, theta_t, speed, omega = x[0], x[1], x[2], x[3], x[4], x[5]
-        xi_v, xi_omega = v[0], v[1]
+        squeeze = x.ndim == 1
+        x = x.reshape(-1, 6)
+        u = u.reshape(-1, 2)
+        v = v.reshape(-1, 2)
+        px, py, theta_c, theta_t, speed, omega = (
+            x[:, 0], x[:, 1], x[:, 2], x[:, 3], x[:, 4], x[:, 5]
+        )
+        xi_v, xi_omega = v[:, 0], v[:, 1]
         dt = self.dt
 
-        u_v_noisy = u[0] * (1.0 + self.sigma_v * xi_v)
-        u_omega_noisy = u[1] * (1.0 + self.sigma_omega * xi_omega)
+        u_v_noisy = u[:, 0] * (1.0 + self.sigma_v * xi_v)
+        u_omega_noisy = u[:, 1] * (1.0 + self.sigma_omega * xi_omega)
 
         px_next = px + dt * speed * torch.cos(theta_c)
         py_next = py + dt * speed * torch.sin(theta_c)
@@ -351,9 +360,10 @@ class ControlledSecondOrderDubinsTrailer(
 
         x_next = torch.stack(
             [px_next, py_next, theta_c_next, theta_t_next, speed_next, omega_next],
-            dim=0,
+            dim=-1,
         )
-        return self._apply_support(x, x_next)
+        out = self._apply_support(x, x_next)
+        return out.reshape(-1) if squeeze else out
 
 
 class ControlledQuadcopter(ControllableStochasticSystem, systems.Quadcopter):

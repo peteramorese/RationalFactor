@@ -15,7 +15,7 @@ from normalizing_flow.composite_model import (
     CompositeConditionalModel,
     CompositeDensityModel,
 )
-from normalizing_flow.transforms import AffineTransform
+from normalizing_flow.transforms import SeparableAffineTransform
 from rational_factor.models.basis_functions import BetaBasis
 from rational_factor.models.factor_forms import LinearFF
 from rational_factor.models.parameters import (
@@ -83,7 +83,7 @@ def plot_marginal_mc_vs_belief(
     beliefs,
     traj_data,
     *,
-    wrap_tf: AffineTransform | None = None,
+    wrap_tf: SeparableAffineTransform | None = None,
     obstacles: Hyperrectangle | None = None,
     goal: Hyperrectangle | None = None,
     reach_belief: list[float] | None = None,
@@ -97,7 +97,7 @@ def plot_marginal_mc_vs_belief(
     Layout is ``(2 * n_marginals, n_timesteps + 1)``. Columns are timesteps.
     Belief panels evaluate ``belief.marginal_density`` on the kept 2D coordinates
     (integrating out all other dimensions). When ``wrap_tf`` (an
-    ``AffineTransform``) is provided, the beliefs are assumed to live in the
+    ``SeparableAffineTransform``) is provided, the beliefs are assumed to live in the
     transformed unit-box space and are pulled back to original coordinates via
     the separable affine change-of-variables formula.
     """
@@ -402,7 +402,7 @@ if __name__ == "__main__":
         torch.zeros(dim, dtype=dtype),
         torch.ones(dim, dtype=dtype),
     )
-    domain_tf = AffineTransform.from_hyperrectangles(
+    domain_tf = SeparableAffineTransform.from_hyperrectangles(
         system.support,
         unit_box,
         trainable=False,

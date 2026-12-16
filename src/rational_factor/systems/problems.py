@@ -547,22 +547,27 @@ OPEN_LOOP_OBSERVABLE_PROBLEMS = {
             dt=0.3,
             road_width=6.0,
             road_length=30.0,
+            # Ice is independent of the car and of the blocking obstacle.
+            ice_patches=(
+                (0.30, 2.70, 5.5, 9.2),
+                (2.90, 5.70, 9.0, 16.5),
+                (1.10, 4.20, 17.5, 21.5),
+            ),
         ),
-        # Small independent Gaussian initial uncertainties, with the car
-        # traveling along +y in the right-hand lane (x approximately 1.5).
+        # Slightly larger independent Gaussian uncertainties; start in the
+        # right-hand lane traveling along +y (x approximately 1.5).
         initial_state_sampler=make_mvnormal_state_sampler(
             mean=torch.tensor([1.5, 1.0, 0.0, 6.8, 0.0, 0.0]),
             covariance=torch.diag(
-                torch.tensor([0.12, 0.10, 0.025, 0.25, 0.08, 0.035]) ** 2
+                torch.tensor([0.22, 0.18, 0.05, 0.40, 0.15, 0.07]) ** 2
             ),
         ),
-        # Cover the full road in position; remaining states are sampled over
-        # a practical range for a small ground vehicle.
+        # On-road coverage so extra offline samples improve importance ESS.
         prev_state_sampler=make_uniform_state_sampler(
-            low=torch.tensor([-4.0, -1.0, -0.55, 1.0, -1.5, -0.65]),
-            high=torch.tensor([10.0, 30.0, 0.55, 9.5, 1.5, 0.65]),
+            low=torch.tensor([0.0, 0.0, -0.70, 1.0, -1.5, -0.80]),
+            high=torch.tensor([6.0, 30.0, 0.70, 9.5, 1.5, 0.80]),
         ),
-        # Steering (rad) and longitudinal accel (m/s^2); within plant clamps.
+        # Steering (rad) and longitudinal accel (m/s^2); braking is available.
         control_limits=Hyperrectangle(
             torch.tensor([-0.30, -3.0]),
             torch.tensor([0.30, 2.0]),
@@ -571,24 +576,25 @@ OPEN_LOOP_OBSERVABLE_PROBLEMS = {
             low=torch.tensor([-0.30, -3.0]),
             high=torch.tensor([0.30, 2.0]),
         ),
-        # Goal at the far end of the road; obstacles include off-road regions (x < 0, x > 6).
+        # Goal at the far end of the right lane; one obstacle blocks that lane
+        # ahead, so the car must turn around it. Off-road boxes remain obstacles.
         goal=_ambient_box(6, {0: (1.0, 2.5), 1: (20.0, 25.0)}),
         obstacles=_ambient_boxes(
             6,
             [
-                {0: (0.3, 0.7), 1: (8.0, 9.0)},
+                {0: (0.40, 2.40), 1: (9.5, 12.5)},
                 {0: (-1e6, 0.0)},
                 {0: (6.0, 1e6)},
             ],
         ),
         safe_set=Hyperrectangle(
-            torch.tensor([0.0, 0.0, -0.45, 2.0, -1.2, -0.5]),
-            torch.tensor([6.0, 27.0, 0.45, 9.0, 1.2, 0.5]),
+            torch.tensor([0.0, 0.0, -0.90, 1.5, -1.2, -0.80]),
+            torch.tensor([6.0, 27.0, 0.90, 9.0, 1.2, 0.80]),
         ),
         n_timesteps=15,
         n_trajectories_test=2000,
-        n_data_tran=30000,
-        n_data_init=3000,
+        n_data_tran=90000,
+        n_data_init=9000,
         seed=42,
         numerical_tolerance=1e-10,
         plot_marginals_list=[(0, 1), (3, 4), (2, 5)],
@@ -1244,9 +1250,14 @@ BOUNDED_OPEN_LOOP_OBSERVABLE_PROBLEMS = {
             road_width=6.0,
             road_length=30.0,
             bounded_support=True,
+            ice_patches=(
+                (0.30, 2.70, 5.5, 9.2),
+                (2.90, 5.70, 9.0, 16.5),
+                (1.10, 4.20, 17.5, 21.5),
+            ),
         ),
         init_mean=torch.tensor([1.5, 1.0, 0.0, 6.8, 0.0, 0.0]),
-        init_std=torch.tensor([0.12, 0.10, 0.025, 0.25, 0.08, 0.035]),
+        init_std=torch.tensor([0.22, 0.18, 0.05, 0.40, 0.15, 0.07]),
         base=OPEN_LOOP_OBSERVABLE_PROBLEMS["icy_road_car"],
     ),
     "scalar_nonlinear_drift": _make_bounded_ol_problem(

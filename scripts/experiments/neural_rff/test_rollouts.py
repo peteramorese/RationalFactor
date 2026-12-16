@@ -21,10 +21,12 @@ import numpy as np
 import torch
 
 from motion_planning.mdp import NeuralBeliefLRFF
+from normalizing_flow.composite_model import CompositeConditionalModel
+from normalizing_flow.transforms import SeparableAffineTransform
 from rational_factor.models.basis_functions import SeparableGaussianBasis
 from rational_factor.models.belief_encoders import MomentEncoder
 from rational_factor.models.factor_forms import LinearFF
-from rational_factor.models.parameters import PositiveParameters, TrainableParameters
+from rational_factor.models.parameters import FixedParameters, PositiveParameters, TrainableParameters
 from rational_factor.systems.problems import OPEN_LOOP_OBSERVABLE_PROBLEMS
 from rational_factor.tools.checkpoint import (
     load_model_package,
@@ -48,6 +50,26 @@ n_test_rollouts = 3
 plot_grid_points = 100
 plot_contour_levels = 12
 plot_dpi = 170
+
+
+def _affine_linear_ff(belief: LinearFF, wrap: SeparableAffineTransform, *, inverse: bool = False) -> LinearFF:
+    def _map_basis(basis: SeparableGaussianBasis) -> SeparableGaussianBasis:
+        mu, std = basis.means_stds()
+        scale = wrap.scale.to(device=mu.device, dtype=mu.dtype).view(1, -1, 1)
+        shift = wrap.shift.to(device=mu.device, dtype=mu.dtype).view(1, -1, 1)
+        abs_scale = scale.abs().clamp_min(torch.finfo(mu.dtype).tiny)
+        if inverse:
+            return SeparableGaussianBasis(FixedParameters((mu - shift) / scale), FixedParameters(std / abs_scale))
+        return SeparableGaussianBasis(FixedParameters(scale * mu + shift), FixedParameters(abs_scale * std))
+
+    phi_t = _map_basis(belief.phi)
+    psi_t = phi_t if belief.phi is belief.psi else _map_basis(belief.psi)
+    return LinearFF(
+        FixedParameters(belief.a()), phi_t, FixedParameters(belief.c()), psi_t,
+        numerical_tolerance=belief.numerical_tolerance,
+        renormalize_h=belief.is_auto_normalized(),
+        register_modules=False,
+    )
 
 
 def _resolve_checkpoint_path() -> Path:
@@ -97,19 +119,37 @@ def _build_and_load(pkg: dict, device: torch.device):
         hidden_features=cfg["encoder_hidden_features"],
         num_hidden_layers=cfg["encoder_hidden_layers"],
     )
-    model = NeuralBeliefLRFF(
-        features=dim,
-        action_features=action_dim,
-        encoder=encoder,
-        n_g_basis=n_g_basis,
-        n_psi_basis=n_psi_basis,
-        hidden_features=cfg["model_hidden_features"],
-        num_hidden_layers=cfg["model_hidden_layers"],
-        min_std=cfg["model_min_std"],
-        center_psi_on_belief_mean=cfg["center_psi_on_belief_mean"],
+    scale = cfg.get("transform_scale", [1.0] * dim)
+    shift = cfg.get("transform_shift", [0.0] * dim)
+    wrap = SeparableAffineTransform(
+        dim,
+        torch.tensor(scale, dtype=dtype, device=device),
+        torch.tensor(shift, dtype=dtype, device=device),
+        trainable=bool(cfg.get("trainable_transform", False)),
+    )
+    model = CompositeConditionalModel(
+        NeuralBeliefLRFF(
+            features=dim,
+            action_features=action_dim,
+            encoder=encoder,
+            n_g_basis=n_g_basis,
+            n_psi_basis=n_psi_basis,
+            hidden_features=cfg["model_hidden_features"],
+            num_hidden_layers=cfg["model_hidden_layers"],
+            min_std=cfg["model_min_std"],
+            center_psi_on_belief_mean=cfg["center_psi_on_belief_mean"],
+        ),
+        context_features=dim,
+        transform=wrap,
+        transform_conditioner=True,
     ).to(device=device, dtype=dtype)
 
-    load_modules(pkg, {"belief": belief, "model": model})
+    load_modules(pkg, {"belief": belief})
+    saved_model = pkg["modules"]["model"]
+    if any(k.startswith("base_density.") or k.startswith("transform.") for k in saved_model):
+        model.load_state_dict(saved_model, strict=False)
+    else:
+        model.base_density.load_state_dict(saved_model)
     belief.eval()
     model.eval()
     return problem_name, problem, belief, model, dtype
@@ -169,8 +209,11 @@ def main():
         beliefs = [belief]
         particles = [mc]
         with torch.no_grad():
+            wrap = model.transform
+            inner = model.base_density
             for t, action in enumerate(test_actions):
-                beliefs.append(model.propagate(beliefs[-1], action))
+                next_z = inner.propagate(_affine_linear_ff(beliefs[-1], wrap), action)
+                beliefs.append(_affine_linear_ff(next_z, wrap, inverse=True))
                 noise = system._v_dist.sample((n_test,)).to(device=device, dtype=dtype)
                 mc = system.next_state(mc, action.expand(n_test, -1), noise)
                 particles.append(mc)

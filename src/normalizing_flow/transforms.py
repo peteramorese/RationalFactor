@@ -7,6 +7,7 @@ Use ``Transforms.make_transform(name, **kwargs)`` as the single entry point.
 from __future__ import annotations
 
 import copy
+from abc import ABC, abstractmethod
 from typing import Sequence
 
 import torch
@@ -33,7 +34,66 @@ from rational_factor.tools.set import Hyperrectangle
 # ---------------------------------------------------------------------------
 
 
-class IdentityTransform(Transform):
+def _as_point_batch(points: torch.Tensor) -> tuple[torch.Tensor, bool]:
+    points = torch.as_tensor(points)
+    if points.ndim == 1:
+        return points.unsqueeze(0), True
+    if points.ndim == 2:
+        return points, False
+    raise ValueError(f"box endpoints must have shape (dim,) or (batch, dim), got {tuple(points.shape)}")
+
+
+class SeparableTransform(Transform, ABC):
+    """Coordinate-wise invertible map with axis-aligned box pushforwards.
+
+    Because each output coordinate depends on only one input coordinate,
+    a hyperrectangle is mapped by transforming its lower/upper endpoints and
+    sorting the results independently in every dimension.
+    """
+
+    features: int
+
+    def _map_box_endpoints(
+        self,
+        box: Hyperrectangle,
+        *,
+        inverse: bool,
+    ) -> Hyperrectangle:
+        if not isinstance(box, Hyperrectangle):
+            raise TypeError(f"box must be a Hyperrectangle, got {type(box).__name__}")
+        if box.dim != self.features:
+            raise ValueError(
+                f"box dimension {box.dim} must match transform features {self.features}"
+            )
+        mapper = self.inverse if inverse else self.forward
+        low, squeeze = _as_point_batch(box.low)
+        high, _ = _as_point_batch(box.high)
+        mapped_low, _ = mapper(low)
+        mapped_high, _ = mapper(high)
+        new_low = torch.minimum(mapped_low, mapped_high)
+        new_high = torch.maximum(mapped_low, mapped_high)
+        if squeeze and not box.is_batched:
+            return Hyperrectangle(new_low[0], new_high[0])
+        return Hyperrectangle(new_low, new_high)
+
+    def forward_box(self, box: Hyperrectangle) -> Hyperrectangle:
+        """Map an axis-aligned box into the transform's output coordinates."""
+        return self._map_box_endpoints(box, inverse=False)
+
+    def inverse_box(self, box: Hyperrectangle) -> Hyperrectangle:
+        """Map an axis-aligned box back into the transform's input coordinates."""
+        return self._map_box_endpoints(box, inverse=True)
+
+    @abstractmethod
+    def forward(self, inputs: torch.Tensor, context: torch.Tensor | None = None):
+        raise NotImplementedError
+
+    @abstractmethod
+    def inverse(self, inputs: torch.Tensor, context: torch.Tensor | None = None):
+        raise NotImplementedError
+
+
+class IdentityTransform(SeparableTransform):
     def __init__(self, features: int):
         super().__init__()
         self.features = features
@@ -89,7 +149,7 @@ class StackedTransform(Transform):
         return torch.cat(x_parts, dim=1), ladj
 
 
-class ErfSeparableTransform(Transform):
+class ErfSeparableTransform(SeparableTransform):
     """Per-dimension Gaussian CDF: ``z_d = Phi((x_d - loc_d) / scale_d)``."""
 
     def __init__(
@@ -181,8 +241,80 @@ class ErfSeparableTransform(Transform):
         return x, ladj
 
 
+def _floating_vector(values: torch.Tensor, *, name: str) -> torch.Tensor:
+    tensor = torch.as_tensor(values).reshape(-1)
+    if not torch.is_floating_point(tensor):
+        tensor = tensor.to(dtype=torch.float32)
+    if tensor.numel() == 0:
+        raise ValueError(f"{name} must be non-empty")
+    return tensor
+
+
 class AffineTransform(Transform):
-    """Per-dimension affine map ``z = scale * x + shift``."""
+    """Dense affine map ``z = x @ matrix.T + shift``."""
+
+    def __init__(
+        self,
+        features: int,
+        matrix: torch.Tensor | None = None,
+        shift: torch.Tensor | None = None,
+        trainable: bool = False,
+    ):
+        super().__init__()
+        self.features = int(features)
+        if self.features <= 0:
+            raise ValueError("features must be positive")
+        if matrix is None:
+            matrix_t = torch.eye(self.features, dtype=torch.float32)
+        else:
+            matrix_t = torch.as_tensor(matrix)
+            if not torch.is_floating_point(matrix_t):
+                matrix_t = matrix_t.to(dtype=torch.float32)
+        if shift is None:
+            shift_t = torch.zeros(self.features, dtype=matrix_t.dtype, device=matrix_t.device)
+        else:
+            shift_t = torch.as_tensor(shift, dtype=matrix_t.dtype, device=matrix_t.device).reshape(-1)
+        if matrix_t.shape != (self.features, self.features):
+            raise ValueError(
+                f"matrix must have shape ({self.features}, {self.features}), "
+                f"got {tuple(matrix_t.shape)}"
+            )
+        if shift_t.shape != (self.features,):
+            raise ValueError(
+                f"shift must have shape ({self.features},), got {tuple(shift_t.shape)}"
+            )
+        if not bool(torch.isfinite(matrix_t).all()) or not bool(torch.isfinite(shift_t).all()):
+            raise ValueError("matrix and shift must be finite")
+        if abs(float(torch.linalg.det(matrix_t.detach().to(dtype=torch.float64)))) == 0.0:
+            raise ValueError("matrix must be invertible")
+        self.trainable = bool(trainable)
+        if self.trainable:
+            self.matrix = torch.nn.Parameter(matrix_t.clone())
+            self.shift = torch.nn.Parameter(shift_t.clone())
+        else:
+            self.register_buffer("matrix", matrix_t.clone())
+            self.register_buffer("shift", shift_t.clone())
+
+    def _matrix_shift(self, inputs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        matrix = self.matrix.to(device=inputs.device, dtype=inputs.dtype)
+        shift = self.shift.to(device=inputs.device, dtype=inputs.dtype)
+        return matrix, shift
+
+    def forward(self, inputs: torch.Tensor, context: torch.Tensor | None = None):
+        matrix, shift = self._matrix_shift(inputs)
+        z = inputs @ matrix.transpose(-1, -2) + shift
+        ladj = torch.log(torch.abs(torch.linalg.det(matrix)))
+        return z, ladj.expand(inputs.shape[:-1])
+
+    def inverse(self, inputs: torch.Tensor, context: torch.Tensor | None = None):
+        matrix, shift = self._matrix_shift(inputs)
+        x = torch.linalg.solve(matrix, (inputs - shift).transpose(-1, -2)).transpose(-1, -2)
+        ladj = -torch.log(torch.abs(torch.linalg.det(matrix)))
+        return x, ladj.expand(inputs.shape[:-1])
+
+
+class SeparableAffineTransform(SeparableTransform):
+    """Per-dimension affine map ``z_i = scale_i * x_i + shift_i``."""
 
     def __init__(
         self,
@@ -192,7 +324,7 @@ class AffineTransform(Transform):
         trainable: bool = False,
     ):
         super().__init__()
-        scale = torch.as_tensor(scale, dtype=torch.float32).reshape(-1)
+        scale = _floating_vector(scale, name="scale")
         shift = torch.as_tensor(shift, dtype=scale.dtype, device=scale.device).reshape(-1)
         if scale.shape != (features,) or shift.shape != (features,):
             raise ValueError(
@@ -211,12 +343,19 @@ class AffineTransform(Transform):
             self.register_buffer("shift", shift.clone())
 
     @classmethod
+    def identity(cls, features: int, *, trainable: bool = False, dtype=None, device=None):
+        dtype = torch.float32 if dtype is None else dtype
+        scale = torch.ones(features, dtype=dtype, device=device)
+        shift = torch.zeros(features, dtype=dtype, device=device)
+        return cls(features, scale, shift, trainable=trainable)
+
+    @classmethod
     def from_hyperrectangles(
         cls,
         start: Hyperrectangle,
         end: Hyperrectangle,
         trainable: bool = False,
-    ) -> AffineTransform:
+    ) -> SeparableAffineTransform:
         """Construct the coordinate-wise affine bijection mapping ``start`` to ``end``."""
         if not isinstance(start, Hyperrectangle) or not isinstance(end, Hyperrectangle):
             raise TypeError("start and end must be Hyperrectangle instances")
@@ -380,6 +519,7 @@ class Transforms:
             "erf": Transforms.erf,
             "erf_separable": Transforms.erf,
             "affine": Transforms.affine,
+            "separable_affine": Transforms.separable_affine,
             "maf": Transforms.maf,
             "nsf": Transforms.nsf,
             "masked_rqs": Transforms.nsf,
@@ -450,22 +590,41 @@ class Transforms:
     def affine(
         *,
         features: int | None = None,
+        matrix: torch.Tensor | None = None,
+        shift: torch.Tensor | None = None,
+        trainable: bool = False,
+        **_unused,
+    ) -> AffineTransform:
+        if features is None:
+            if matrix is None:
+                raise ValueError("affine requires features, or a square matrix")
+            features = int(torch.as_tensor(matrix).shape[0])
+        return AffineTransform(features, matrix=matrix, shift=shift, trainable=trainable)
+
+    @staticmethod
+    def separable_affine(
+        *,
+        features: int | None = None,
         scale: torch.Tensor | None = None,
         shift: torch.Tensor | None = None,
         start: Hyperrectangle | None = None,
         end: Hyperrectangle | None = None,
         trainable: bool = False,
         **_unused,
-    ) -> AffineTransform:
+    ) -> SeparableAffineTransform:
         if start is not None and end is not None:
-            return AffineTransform.from_hyperrectangles(
+            return SeparableAffineTransform.from_hyperrectangles(
                 start, end, trainable=trainable
             )
         if scale is None or shift is None:
-            raise ValueError("affine requires scale/shift, or start/end hyperrectangles")
+            if features is None:
+                raise ValueError(
+                    "separable_affine requires scale/shift, start/end hyperrectangles, or features"
+                )
+            return SeparableAffineTransform.identity(features, trainable=trainable)
         if features is None:
             features = torch.as_tensor(scale).numel()
-        return AffineTransform(features, scale, shift, trainable=trainable)
+        return SeparableAffineTransform(features, scale, shift, trainable=trainable)
 
     @staticmethod
     def clamp(

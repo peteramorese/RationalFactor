@@ -26,10 +26,12 @@ from motion_planning.objectives import (
     probability_of_reach_avoid_safe,
     reach_avoid_safe_probabilities,
 )
+from normalizing_flow.composite_model import CompositeConditionalModel
+from normalizing_flow.transforms import SeparableAffineTransform
 from rational_factor.models.basis_functions import SeparableGaussianBasis
 from rational_factor.models.belief_encoders import MomentEncoder
 from rational_factor.models.factor_forms import LinearFF
-from rational_factor.models.parameters import PositiveParameters, TrainableParameters
+from rational_factor.models.parameters import FixedParameters, PositiveParameters, TrainableParameters
 from rational_factor.systems.base import sample_trajectories_without_collisions
 from rational_factor.systems.problems import OPEN_LOOP_OBSERVABLE_PROBLEMS
 from rational_factor.tools.checkpoint import (
@@ -251,6 +253,26 @@ def plot_reach_avoid_comparison(
     print(f"Saved reach-avoid comparison to {out_path}")
 
 
+def _affine_linear_ff(belief: LinearFF, wrap: SeparableAffineTransform, *, inverse: bool = False) -> LinearFF:
+    def _map_basis(basis: SeparableGaussianBasis) -> SeparableGaussianBasis:
+        mu, std = basis.means_stds()
+        scale = wrap.scale.to(device=mu.device, dtype=mu.dtype).view(1, -1, 1)
+        shift = wrap.shift.to(device=mu.device, dtype=mu.dtype).view(1, -1, 1)
+        abs_scale = scale.abs().clamp_min(torch.finfo(mu.dtype).tiny)
+        if inverse:
+            return SeparableGaussianBasis(FixedParameters((mu - shift) / scale), FixedParameters(std / abs_scale))
+        return SeparableGaussianBasis(FixedParameters(scale * mu + shift), FixedParameters(abs_scale * std))
+
+    phi_t = _map_basis(belief.phi)
+    psi_t = phi_t if belief.phi is belief.psi else _map_basis(belief.psi)
+    return LinearFF(
+        FixedParameters(belief.a()), phi_t, FixedParameters(belief.c()), psi_t,
+        numerical_tolerance=belief.numerical_tolerance,
+        renormalize_h=belief.is_auto_normalized(),
+        register_modules=False,
+    )
+
+
 def _resolve_checkpoint_path() -> Path:
     name = sys.argv[1] if len(sys.argv) > 1 else model_name
     return resolve_model_package_path(__file__, name, prefix="lrff_model")
@@ -298,19 +320,35 @@ def _build_and_load(pkg: dict, device: torch.device):
         hidden_features=cfg["encoder_hidden_features"],
         num_hidden_layers=cfg["encoder_hidden_layers"],
     )
-    model = NeuralBeliefLRFF(
-        features=dim,
-        action_features=action_dim,
-        encoder=encoder,
-        n_g_basis=n_g_basis,
-        n_psi_basis=n_psi_basis,
-        hidden_features=cfg["model_hidden_features"],
-        num_hidden_layers=cfg["model_hidden_layers"],
-        min_std=cfg["model_min_std"],
-        center_psi_on_belief_mean=cfg["center_psi_on_belief_mean"],
+    wrap = SeparableAffineTransform(
+        dim,
+        torch.tensor(cfg.get("transform_scale", [1.0] * dim), dtype=dtype, device=device),
+        torch.tensor(cfg.get("transform_shift", [0.0] * dim), dtype=dtype, device=device),
+        trainable=bool(cfg.get("trainable_transform", False)),
+    )
+    model = CompositeConditionalModel(
+        NeuralBeliefLRFF(
+            features=dim,
+            action_features=action_dim,
+            encoder=encoder,
+            n_g_basis=n_g_basis,
+            n_psi_basis=n_psi_basis,
+            hidden_features=cfg["model_hidden_features"],
+            num_hidden_layers=cfg["model_hidden_layers"],
+            min_std=cfg["model_min_std"],
+            center_psi_on_belief_mean=cfg["center_psi_on_belief_mean"],
+        ),
+        context_features=dim,
+        transform=wrap,
+        transform_conditioner=True,
     ).to(device=device, dtype=dtype)
 
-    load_modules(pkg, {"belief": belief, "model": model})
+    load_modules(pkg, {"belief": belief})
+    saved_model = pkg["modules"]["model"]
+    if any(k.startswith("base_density.") or k.startswith("transform.") for k in saved_model):
+        model.load_state_dict(saved_model, strict=False)
+    else:
+        model.base_density.load_state_dict(saved_model)
     return problem_name, problem, belief, model, dtype
 
 
@@ -340,8 +378,12 @@ def main():
     for parameter in tran_model.parameters():
         parameter.requires_grad_(False)
     tran_model.eval()
+    wrap = tran_model.transform
+    inner = tran_model.base_density
+    inner.eval()
     with torch.no_grad():
         init_model = belief.absorb_norm_constant().eval()
+        init_latent = _affine_linear_ff(init_model, wrap).eval()
 
     obstacles_dev = Hyperrectangle(
         obstacles.low.to(device=device, dtype=dtype),
@@ -356,6 +398,10 @@ def main():
         safe_set.high.to(device=device, dtype=dtype),
     )
     forbidden_dev = obstacles_dev.union(goal_dev)
+    obstacles_z = wrap.forward_box(obstacles_dev)
+    goal_z = wrap.forward_box(goal_dev)
+    safe_set_z = wrap.forward_box(safe_set_dev)
+    forbidden_z = wrap.forward_box(forbidden_dev)
 
     action_limits = Hyperrectangle(
         problem.control_limits.low.to(device=device, dtype=dtype),
@@ -384,7 +430,7 @@ def main():
     for epoch in range(ctrl_epochs):
         ctrl_opt.zero_grad()
         pra = probability_of_reach_avoid_safe(
-            init_model, tran_model, controller, obstacles_dev, goal_dev, safe_set_dev
+            init_latent, inner, controller, obstacles_z, goal_z, safe_set_z
         )
         loss_ctrl = -pra
         loss_ctrl.backward()
@@ -415,17 +461,20 @@ def main():
 
     with torch.no_grad():
         reach_belief = reach_avoid_safe_probabilities(
-            init_model, tran_model, controller, obstacles_dev, goal_dev, safe_set_dev
+            init_latent, inner, controller, obstacles_z, goal_z, safe_set_z
         ).detach().cpu()
 
-        belief_seq = [init_model]
+        belief_seq_z = [init_latent]
         for t in range(n_timesteps_prop):
-            belief_seq.append(
-                tran_model.propagate_set_difference(
-                    belief_seq[-1], controller(t), safe_set_dev, forbidden_dev
+            belief_seq_z.append(
+                inner.propagate_set_difference(
+                    belief_seq_z[-1],
+                    controller(t),
+                    wrap.forward_box(safe_set_dev),
+                    wrap.forward_box(forbidden_dev),
                 )
             )
-        belief_seq = [b.eval() for b in belief_seq]
+        belief_seq = [_affine_linear_ff(b, wrap, inverse=True).eval() for b in belief_seq_z]
 
     reach_mc = problem.test_reach_avoid_safe_probabilities(_ctrl_k).cpu()
     traj_free = [
