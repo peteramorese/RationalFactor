@@ -6,7 +6,7 @@ import torch
 from rational_factor.models.basis_functions import GaussianBasis, SeparableGaussianBasis
 from rational_factor.models.belief_encoders import (
     BeliefEncoder, EvaluationEncoder, FactorFormInnerProductEncoder,
-    InnerProductEncoder,
+    InnerProductEncoder, RidgeSplineEncoder,
 )
 from rational_factor.models.factor_forms import LinearFF
 from rational_factor.models.parameters import FixedParameters, TrainableParameters, PositiveParameters
@@ -208,3 +208,95 @@ def test_evaluation_encoder_for_absorbed_normalization():
     encoder = EvaluationEncoder(2, 4, 5).double()
     torch.testing.assert_close(encoder.features(original), encoder.features(absorbed),
                                rtol=1e-12, atol=1e-12)
+
+
+def test_ridge_spline_encoder_shapes_gradients_and_gaussian_assert():
+    encoder = RidgeSplineEncoder(
+        2, n_features=4, encoding_dim=5, n_knots=5, hidden_features=16, num_hidden_layers=1
+    ).double()
+    p = belief()
+    features = encoder.features(p)
+    encoded = encoder.encode(p)
+    assert features.shape == (1, 4)
+    assert encoded.shape == (1, 5)
+    assert torch.isfinite(features).all() and torch.isfinite(encoded).all()
+    assert abs(encoder._expand_gmm(p)[0].sum().item() - 1.0) < 1e-10
+    knots = encoder.knots()
+    assert knots.shape == (4, 5)
+    assert torch.all(knots[:, 1:] > knots[:, :-1])
+
+    encoded.square().sum().backward()
+    assert torch.isfinite(encoder.directions.grad).all()
+    assert encoder.directions.grad.abs().sum() > 0
+    assert encoder.spline_coeffs.grad.abs().sum() > 0
+    assert encoder.knot_gap_raw.grad.abs().sum() > 0
+    assert torch.isfinite(encoder.offsets.grad).all()
+    assert encoder.offsets.grad.abs().sum() > 0
+
+    with pytest.raises(AssertionError, match="Gaussian"):
+        from rational_factor.models.basis_functions import BernsteinBasis
+        encoder.features(LinearFF(
+            FixedParameters(torch.ones(1, 3, dtype=torch.float64)),
+            BernsteinBasis(2, 3, dtype=torch.float64),
+            FixedParameters(torch.ones(1, 3, dtype=torch.float64)),
+            BernsteinBasis(2, 3, dtype=torch.float64),
+        ))
+
+
+def test_ridge_spline_matches_numerical_expectation_and_identity():
+    torch.manual_seed(0)
+    encoder = RidgeSplineEncoder(
+        2, n_features=3, encoding_dim=2, n_knots=5, hidden_features=8, num_hidden_layers=1
+    ).double()
+    p = belief()
+
+    xs = torch.linspace(-6.0, 6.0, 181, dtype=torch.float64)
+    ys = torch.linspace(-6.0, 6.0, 181, dtype=torch.float64)
+    X, Y = torch.meshgrid(xs, ys, indexing="ij")
+    points = torch.stack([X.reshape(-1), Y.reshape(-1)], dim=-1)
+    pdf = p(points)
+    area = (xs[1] - xs[0]) * (ys[1] - ys[0])
+    with torch.no_grad():
+        encoder.offsets.copy_(torch.tensor([-0.4, 0.3, 0.7], dtype=torch.float64))
+    features = encoder.features(p)
+    directions = encoder.unit_directions()
+    for k in range(3):
+        t = points @ directions[k] + encoder.offsets[k]
+        numerical = (encoder.eval_ridge(t, k) * pdf).sum() * area
+        torch.testing.assert_close(features[0, k], numerical, atol=5e-4, rtol=1e-4)
+
+    with torch.no_grad():
+        encoder.spline_coeffs[0].copy_(encoder.knots()[0])
+    weights, means, _ = encoder._expand_gmm(p)
+    expected = (encoder.unit_directions()[0] * (weights[:, None] * means).sum(0)).sum()
+    expected = expected + encoder.offsets[0]
+    torch.testing.assert_close(encoder.features(p)[0, 0], expected, atol=1e-12, rtol=0)
+
+
+def test_ridge_spline_on_random_gaussian_linearff():
+    torch.manual_seed(3)
+    for dim, n_g, n_h in [(2, 2, 2), (3, 3, 2), (4, 2, 3)]:
+        g_mean = torch.randn(1, n_g, dim, dtype=torch.float64)
+        h_mean = torch.randn(1, n_h, dim, dtype=torch.float64)
+        g_factor = torch.randn(1, n_g, dim, dim, dtype=torch.float64)
+        h_factor = torch.randn(1, n_h, dim, dim, dtype=torch.float64)
+        g_cov = g_factor @ g_factor.transpose(-1, -2) + 0.25 * torch.eye(dim, dtype=torch.float64)
+        h_cov = h_factor @ h_factor.transpose(-1, -2) + 0.25 * torch.eye(dim, dtype=torch.float64)
+        p = LinearFF(
+            FixedParameters(torch.softmax(torch.randn(1, n_g, dtype=torch.float64), dim=-1)),
+            GaussianBasis(FixedParameters(g_mean), FixedParameters(g_cov)),
+            FixedParameters(torch.softmax(torch.randn(1, n_h, dtype=torch.float64), dim=-1)),
+            GaussianBasis(FixedParameters(h_mean), FixedParameters(h_cov)),
+        )
+        encoder = RidgeSplineEncoder(
+            dim, n_features=5, encoding_dim=6, n_knots=4, hidden_features=12, num_hidden_layers=1
+        ).double()
+        out = encoder.encode(p)
+        assert out.shape == (1, 6)
+        assert torch.isfinite(out).all()
+        assert abs(encoder._expand_gmm(p)[0].sum().item() - 1.0) < 1e-8
+        out.square().mean().backward()
+        assert torch.isfinite(encoder.directions.grad).all()
+        assert encoder.directions.grad.abs().sum() > 0
+        assert torch.isfinite(encoder.offsets.grad).all()
+        assert encoder.offsets.grad.abs().sum() > 0

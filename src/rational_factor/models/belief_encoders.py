@@ -7,11 +7,12 @@ they can take inner products against full or separable Gaussian belief bases.
 
 from __future__ import annotations
 
+import math
 from abc import ABC, abstractmethod
 
 import torch
 
-from .basis_functions import Basis, GaussianBasis, SeparableGaussianBasis
+from .basis_functions import Basis, BSpline1DBasis, GaussianBasis, SeparableGaussianBasis
 from .density_model import DensityModel
 from .factor_forms import LinearFF
 from .mlp import MLP
@@ -239,6 +240,199 @@ class EvaluationEncoder(_LinearFFEncoder):
         """Return true density evaluations with shape (1, n_points)."""
         belief = self._check_belief(belief)
         return belief.log_density(self.points).exp().reshape(1, -1)
+
+    def encode(self, belief: DensityModel) -> torch.Tensor:
+        return self.network(self.features(belief))
+
+
+class RidgeSplineEncoder(_LinearFFEncoder):
+    r"""Encode a Gaussian LinearFF via ridge spline expectations.
+
+    Feature ``k`` is ``E_{x ~ p}[f_k(u_k · x + b_k)]``, where ``f_k`` is a degree-1
+    (C^0) open B-spline on trainable knots with linear tails, ``u_k`` is a
+    trainable unit direction, and ``b_k`` is a trainable offset. Expanding
+    ``p ∝ g h`` yields a GMM; each component projects to a 1D Gaussian, so the
+    ridge expectation is closed form.
+    """
+
+    def __init__(
+        self,
+        dim: int,
+        n_features: int,
+        encoding_dim: int,
+        *,
+        n_knots: int = 5,
+        knot_span: float = 3.0,
+        hidden_features: int = 128,
+        num_hidden_layers: int = 2,
+    ):
+        super().__init__(dim, n_features, encoding_dim, hidden_features, num_hidden_layers)
+        if n_features < 1:
+            raise ValueError("n_features must be positive")
+        if n_knots < 2:
+            raise ValueError("n_knots must be at least 2")
+        if knot_span <= 0:
+            raise ValueError("knot_span must be positive")
+        self.n_features = int(n_features)
+        self.n_knots = int(n_knots)
+        self.directions = torch.nn.Parameter(torch.randn(n_features, dim))
+        self.offsets = torch.nn.Parameter(torch.zeros(n_features))
+        # Ordered knots via start + cumulative softplus gaps (independent per ridge).
+        starts = torch.full((n_features,), -float(knot_span))
+        gap0 = 2.0 * float(knot_span) / (n_knots - 1)
+        self.knot_start = torch.nn.Parameter(starts)
+        self.knot_gap_raw = torch.nn.Parameter(
+            torch.full((n_features, n_knots - 1), math.log(math.expm1(gap0)))
+        )
+        self.spline_coeffs = torch.nn.Parameter(torch.randn(n_features, n_knots) * 0.1)
+
+    def knots(self) -> torch.Tensor:
+        """Ordered knots with shape ``(n_features, n_knots)``."""
+        gaps = torch.nn.functional.softplus(self.knot_gap_raw) + 1e-4
+        return self.knot_start[:, None] + torch.cumsum(
+            torch.cat([torch.zeros_like(gaps[:, :1]), gaps], dim=-1), dim=-1
+        )
+
+    def unit_directions(self) -> torch.Tensor:
+        return torch.nn.functional.normalize(self.directions, dim=-1, eps=1e-8)
+
+    def _gaussian_belief(self, belief: DensityModel) -> LinearFF:
+        belief = self._check_belief(belief)
+        valid = (GaussianBasis, SeparableGaussianBasis)
+        assert isinstance(belief.phi, valid) and isinstance(belief.psi, valid), (
+            "RidgeSplineEncoder requires LinearFF beliefs with Gaussian basis functions"
+        )
+        return belief
+
+    def _expand_gmm(self, belief: LinearFF) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Expand ``g*h`` into mixture weights, means, and covariances.
+
+        Returns ``weights (n,)``, ``means (n, dim)``, ``covs (n, dim, dim)`` for the
+        (possibly normalized) belief, flattening the ``n_g * n_h`` product components.
+        """
+        mg, Sg, ag = GaussianBasis._extract(belief.phi)
+        mh, Sh, ah = GaussianBasis._extract(belief.psi)
+        a = self._coefficients(belief.a) * ag  # (1, n_g)
+        c = self._coefficients(belief.c) * ah  # (1, n_h)
+        Pg = torch.cholesky_inverse(torch.linalg.cholesky(Sg))
+        Ph = torch.cholesky_inverse(torch.linalg.cholesky(Sh))
+        # Pairwise product precision / mean.
+        P = Pg[:, :, None] + Ph[:, None, :]                        # (1, ng, nh, d, d)
+        lin = (Pg @ mg[..., None]).squeeze(-1)[:, :, None] + (
+            Ph @ mh[..., None]
+        ).squeeze(-1)[:, None, :]                                  # (1, ng, nh, d)
+        chol_P = torch.linalg.cholesky(P)
+        mu = torch.cholesky_solve(lin[..., None], chol_P).squeeze(-1)
+        cov = torch.cholesky_inverse(chol_P)
+        # Overlap amplitude z_ij N(mu, cov) = amp_i amp_j φ_i ψ_j.
+        chol_g, chol_h = torch.linalg.cholesky(Sg), torch.linalg.cholesky(Sh)
+        logdet_g = 2 * torch.log(torch.diagonal(chol_g, dim1=-2, dim2=-1)).sum(-1)
+        logdet_h = 2 * torch.log(torch.diagonal(chol_h, dim1=-2, dim2=-1)).sum(-1)
+        logdet_P = 2 * torch.log(torch.diagonal(chol_P, dim1=-2, dim2=-1)).sum(-1)
+        quad_g = (mg.unsqueeze(2) * (Pg @ mg[..., None]).squeeze(-1).unsqueeze(2)).sum(-1)
+        quad_h = (mh.unsqueeze(1) * (Ph @ mh[..., None]).squeeze(-1).unsqueeze(1)).sum(-1)
+        quad_star = (lin * mu).sum(-1)
+        d = self.dim
+        log_z = -0.5 * (
+            d * math.log(2 * math.pi) + logdet_g[:, :, None] + logdet_h[:, None, :]
+            + logdet_P + quad_g + quad_h - quad_star
+        )
+        weights = (a[:, :, None] * c[:, None, :] * log_z.exp()).reshape(-1)
+        if belief.is_auto_normalized():
+            weights = weights * belief.norm_constant()
+        return weights, mu.reshape(-1, d), cov.reshape(-1, d, d)
+
+    @staticmethod
+    def _linear_gaussian_integral(
+        alpha: torch.Tensor,
+        beta: torch.Tensor,
+        lo: torch.Tensor,
+        hi: torch.Tensor,
+        mu: torch.Tensor,
+        var: torch.Tensor,
+        *,
+        left_unbounded: bool = False,
+        right_unbounded: bool = False,
+    ) -> torch.Tensor:
+        """``∫ (alpha + beta t) N(t; mu, var) dt`` on ``[lo, hi]`` (finite) or a one-sided tail."""
+        sigma = var.clamp_min(1e-12).sqrt()
+        sqrt2 = math.sqrt(2.0)
+        inv_sqrt2pi = 1.0 / math.sqrt(2.0 * math.pi)
+
+        def _cdf(z):
+            return 0.5 * (1.0 + torch.erf(z / sqrt2))
+
+        def _pdf(z):
+            return inv_sqrt2pi * torch.exp(-0.5 * z.square())
+
+        if left_unbounded:
+            z = (hi - mu) / sigma
+            mass, phi_hi, phi_lo = _cdf(z), _pdf(z), torch.zeros_like(z)
+        elif right_unbounded:
+            z = (lo - mu) / sigma
+            mass, phi_lo, phi_hi = 1.0 - _cdf(z), _pdf(z), torch.zeros_like(z)
+        else:
+            z_lo, z_hi = (lo - mu) / sigma, (hi - mu) / sigma
+            mass = _cdf(z_hi) - _cdf(z_lo)
+            phi_lo, phi_hi = _pdf(z_lo), _pdf(z_hi)
+        t_mom = mu * mass - sigma * (phi_hi - phi_lo)
+        return alpha * mass + beta * t_mom
+
+    def ridge_expectations(
+        self,
+        weights: torch.Tensor,
+        means: torch.Tensor,
+        covs: torch.Tensor,
+    ) -> torch.Tensor:
+        """Analytical ``∑_n w_n ∫ f_k(t) N(t; u_k·μ_n + b_k, u_k^T Σ_n u_k) dt``."""
+        U = self.unit_directions()                          # (F, d)
+        knots = self.knots()                                # (F, K)
+        values = self.spline_coeffs                         # (F, K)
+        mu = torch.einsum("fd,nd->fn", U, means) + self.offsets[:, None]
+        var = torch.einsum("fd,nde,fe->fn", U, covs, U).clamp_min(1e-12)
+        slopes = (values[:, 1:] - values[:, :-1]) / (knots[:, 1:] - knots[:, :-1])
+        piece_alpha = values[:, :-1] - slopes * knots[:, :-1]
+        F, N = mu.shape
+        # Interior segments [ξ_k, ξ_{k+1}].
+        n_int = self.n_knots - 1
+        alpha_i = piece_alpha[:, None, :].expand(F, N, n_int)
+        beta_i = slopes[:, None, :].expand(F, N, n_int)
+        lo_i = knots[:, None, :-1].expand(F, N, n_int)
+        hi_i = knots[:, None, 1:].expand(F, N, n_int)
+        mu_e = mu.unsqueeze(-1).expand(F, N, n_int)
+        var_e = var.unsqueeze(-1).expand(F, N, n_int)
+        total = self._linear_gaussian_integral(alpha_i, beta_i, lo_i, hi_i, mu_e, var_e).sum(-1)
+        # Linear tails: (-∞, ξ0] and [ξ_{K-1}, +∞) continuing the end slopes.
+        a_l = piece_alpha[:, :1].expand(F, N)
+        b_l = slopes[:, :1].expand(F, N)
+        total = total + self._linear_gaussian_integral(
+            a_l, b_l, knots[:, :1].expand(F, N), knots[:, :1].expand(F, N), mu, var,
+            left_unbounded=True,
+        )
+        a_r = piece_alpha[:, -1:].expand(F, N)
+        b_r = slopes[:, -1:].expand(F, N)
+        total = total + self._linear_gaussian_integral(
+            a_r, b_r, knots[:, -1:].expand(F, N), knots[:, -1:].expand(F, N), mu, var,
+            right_unbounded=True,
+        )
+        return (total * weights).sum(dim=-1).unsqueeze(0)
+
+    def eval_ridge(self, t: torch.Tensor, feature_index: int = 0) -> torch.Tensor:
+        """Evaluate ridge spline ``f_k`` at 1D locations ``t`` (with linear tails)."""
+        knots = self.knots()[feature_index]
+        values = self.spline_coeffs[feature_index]
+        open_knots = BSpline1DBasis.open_knots_from_breaks(knots, degree=1)
+        interior = BSpline1DBasis.eval_basis(t, open_knots, 1, self.n_knots) @ values
+        slope_l = (values[1] - values[0]) / (knots[1] - knots[0])
+        slope_r = (values[-1] - values[-2]) / (knots[-1] - knots[-2])
+        out = torch.where(t < knots[0], values[0] + slope_l * (t - knots[0]), interior)
+        return torch.where(t > knots[-1], values[-1] + slope_r * (t - knots[-1]), out)
+
+    def features(self, belief: DensityModel) -> torch.Tensor:
+        """Return analytical ridge expectations with shape ``(1, n_features)``."""
+        belief = self._gaussian_belief(belief)
+        weights, means, covs = self._expand_gmm(belief)
+        return self.ridge_expectations(weights, means, covs)
 
     def encode(self, belief: DensityModel) -> torch.Tensor:
         return self.network(self.features(belief))
