@@ -1,38 +1,31 @@
-"""On-policy, importance-weighted conditional MLE for NeuralBeliefLRFF.
+"""On-policy, pooled importance-weighted conditional MLE for NeuralBeliefLRFF.
 
-Given offline transitions (u, x, xp), first fit a normalizing flow to their
-input-state marginal mu(x).  For each epoch, roll out K beliefs using the
-current model and actions drawn from the available controls.  Then each SGD
-minibatch receives the *same* K beliefs and their globally normalized
-importance weights p_t(x_i)/mu(x_i), with individual u_i in the conditional
-likelihood.  One epoch processes the complete transition dataset K times.
-
-Rollout beliefs are collected under no_grad (DAgger-style data aggregation),
-so SGD targets do not move or backpropagate through earlier rollout steps.
-The transition model is updated; the separately fitted flow is frozen.
+Recursive rollouts select the training beliefs. At each reweighting step, all
+belief-state pairs share one importance-weight normalization over the offline
+transition dataset. Rollout beliefs and weights are detached from SGD.
+The input-state density flow mu(x) is fitted separately and frozen.
+ESS is diagnostic only; no belief is rejected based on ESS.
 """
-
 from __future__ import annotations
-
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, field
 import time
+import math
 from typing import Callable
-
 import torch
 from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
-
 from motion_planning.mdp import NeuralBeliefLRFF
 from normalizing_flow.composite_model import CompositeConditionalModel, CompositeDensityModel
 from normalizing_flow.transforms import SeparableAffineTransform
 from rational_factor.models.basis_functions import SeparableGaussianBasis
+from rational_factor.models.belief_encoders import GaussianFFEncoder
 from rational_factor.models.density_model import DensityModel
 from rational_factor.models.distributions import Gaussian
 from rational_factor.models.factor_forms import LinearFF
 import rational_factor.models.loss as loss_fn
 from rational_factor.models.parameters import FixedParameters
 from rational_factor.models.train import Trainer, TrainingProgressBar, TrainingTimer
-
 
 def fit_state_density_flow(
     x: torch.Tensor, *, epochs: int = 20, batch_size: int = 256,
@@ -47,7 +40,6 @@ def fit_state_density_flow(
         raise ValueError("epochs, batch_size and learning_rate must be positive")
     if num_layers < 1 or hidden_features < 1:
         raise ValueError("num_layers and hidden_features must be positive")
-
     features = x.shape[1]
     base_density = Gaussian(
         torch.zeros(1, features, device=x.device, dtype=x.dtype),
@@ -60,7 +52,6 @@ def fit_state_density_flow(
         num_layers=num_layers,
         hidden_features=hidden_features,
     ).to(device=x.device, dtype=x.dtype)
-
     if verbose:
         print("Training state density flow")
     loader = DataLoader(TensorDataset(x), batch_size=batch_size, shuffle=True)
@@ -85,7 +76,6 @@ def fit_state_density_flow(
         param.requires_grad_(False)
     return flow, history
 
-
 @dataclass
 class BeliefLRFFTrainingResult:
     model: NeuralBeliefLRFF | CompositeConditionalModel
@@ -94,7 +84,7 @@ class BeliefLRFFTrainingResult:
     losses: list[float]
     effective_sample_sizes: list[list[float]]
     rollout_actions: list[torch.Tensor]
-
+    pooled_effective_sample_sizes: list[float] = field(default_factory=list)
 
 def _affine_linear_ff(
     belief: LinearFF, wrap: SeparableAffineTransform, *, inverse: bool = False
@@ -115,7 +105,6 @@ def _affine_linear_ff(
             FixedParameters(scale * mu + shift),
             FixedParameters(abs_scale * std),
         )
-
     phi_t = _map_basis(belief.phi)
     psi_t = phi_t if belief.phi is belief.psi else _map_basis(belief.psi)
     return LinearFF(
@@ -128,7 +117,6 @@ def _affine_linear_ff(
         register_modules=False,
     )
 
-
 def _inner_belief_lrff(model) -> tuple[NeuralBeliefLRFF, SeparableAffineTransform | None]:
     if isinstance(model, NeuralBeliefLRFF):
         return model, None
@@ -137,7 +125,6 @@ def _inner_belief_lrff(model) -> tuple[NeuralBeliefLRFF, SeparableAffineTransfor
             raise TypeError("composite NeuralBeliefLRFF wraps must use SeparableAffineTransform")
         return model.base_density, model.transform
     raise TypeError("model must be NeuralBeliefLRFF or a separable-affine CompositeConditionalModel")
-
 
 def _validate_data(data, model) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     if not isinstance(data, (list, tuple)) or len(data) != 3:
@@ -153,17 +140,12 @@ def _validate_data(data, model) -> tuple[torch.Tensor, torch.Tensor, torch.Tenso
         raise ValueError("transition data must have at least two finite samples")
     return u, x, xp
 
-
 @torch.no_grad()
-def importance_weights(
+def _importance_statistics(
     belief: LinearFF, x: torch.Tensor, log_mu: torch.Tensor, *,
     eval_batch_size: int = 2048,
-) -> tuple[torch.Tensor, float]:
-    """Globally normalized p(x_i)/mu(x_i), with numerical stability and ESS.
-
-    The weights are normalized over the entire offline dataset, NOT inside
-    individual SGD minibatches. The input belief should be unit mass.
-    """
+) -> tuple[torch.Tensor, float, torch.Tensor]:
+    """Return within-belief weights, diagnostic ESS and log total raw weight."""
     if not isinstance(belief, LinearFF):
         raise TypeError("importance weighting expects a LinearFF belief")
     if eval_batch_size < 1 or log_mu.shape != (x.shape[0],):
@@ -172,20 +154,31 @@ def importance_weights(
         belief.log_density(chunk).reshape(-1)
         for chunk in x.split(eval_batch_size)
     ])
-    log_ratio = log_p - log_mu
+    log_ratio = log_p.to(torch.float64) - log_mu.to(torch.float64)
     if not torch.isfinite(log_ratio).all():
         raise FloatingPointError("importance log ratios must be finite")
     weights = torch.softmax(log_ratio, dim=0)
     ess = float(weights.square().sum().reciprocal().item())
-    return weights, ess
+    log_total = torch.logsumexp(log_ratio, dim=0)
+    return weights, ess, log_total
 
+
+@torch.no_grad()
+def importance_weights(
+    belief: LinearFF, x: torch.Tensor, log_mu: torch.Tensor, *,
+    eval_batch_size: int = 2048,
+) -> tuple[torch.Tensor, float]:
+    """Within-belief normalized weights and ESS (legacy helper API)."""
+    weights, ess, _ = _importance_statistics(
+        belief, x, log_mu, eval_batch_size=eval_batch_size
+    )
+    return weights.to(dtype=x.dtype), ess
 
 @torch.no_grad()
 def prune_importance_weights(
     weights: torch.Tensor, prune_epsilon: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Drop the largest number of lowest-weight samples with total mass <= prune_epsilon.
-
     Returns ``(kept_indices, renormalized_weights)`` on the same device/dtype as
     ``weights``, with ``renormalized_weights.sum() == 1``.
     """
@@ -202,13 +195,11 @@ def prune_importance_weights(
     kept_w = kept_w / kept_w.sum()
     return kept_idx, kept_w
 
-
 @torch.no_grad()
 def threshold_importance_weights(
     weights: torch.Tensor, threshold: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Keep all samples with ``weights >= threshold`` and renormalize (O(N), no sort).
-
     Falls back to the highest-weight sample if no sample meets ``threshold``.
     """
     if not (0.0 <= threshold < 1.0):
@@ -219,7 +210,6 @@ def threshold_importance_weights(
     kept_w = weights[kept_idx]
     kept_w = kept_w / kept_w.sum()
     return kept_idx, kept_w
-
 
 def _sample_rollout_actions(
     actions: torch.Tensor, horizon: int,
@@ -236,7 +226,7 @@ def _sample_rollout_actions(
         for _ in range(n_rollouts):
             traj = [
                 torch.as_tensor(rollout_actions(t), dtype=actions.dtype,
-                                device=actions.device).reshape(-1)
+                device=actions.device).reshape(-1)
                 for t in range(horizon)
             ]
             if any(row.shape != (actions.shape[1],) for row in traj):
@@ -253,15 +243,15 @@ def _sample_rollout_actions(
         f"or ({n_rollouts}, {horizon}, {actions.shape[1]})"
     )
 
-
 class NeuralBeliefLRFFTrainer:
-    """On-policy, importance-weighted conditional MLE trainer for :class:`NeuralBeliefLRFF`.
-
+    """On-policy, pooled importance-weighted conditional MLE trainer for :class:`NeuralBeliefLRFF`.
     Fits (or reuses) an input-state density model ``mu(x)`` at initialization,
-    precomputes initial-belief importance weights, and trains ``model`` over
+    precomputes initial-belief importance statistics, and trains ``model`` over
     multi-step on-policy rollouts with optional particle pruning, horizon
     curriculum, ``AdamW`` weight decay, cosine learning-rate annealing, and
     :class:`TrainingTimer` / :class:`TrainingProgressBar` progress reporting.
+    ESS is reported for diagnostics, never used to reject beliefs. All rollout
+    timesteps and trajectories share one normalization at each refresh.
     """
 
     def __init__(
@@ -281,7 +271,7 @@ class NeuralBeliefLRFFTrainer:
         flow_layers: int = 3,
         flow_hidden_features: int = 32,
         weight_batch_size: int = 2048,
-        min_effective_samples: float = 8.0,
+        weight_min_std: float | Sequence[float] | torch.Tensor | None = None,
         grad_clip: float | None = 10.0,
         input_density: DensityModel | None = None,
         verbose: bool = False,
@@ -291,8 +281,6 @@ class NeuralBeliefLRFFTrainer:
             raise TypeError("initial_belief must be a compatible LinearFF")
         if horizon < 1 or weight_batch_size < 1:
             raise ValueError("horizon and weight_batch_size must be positive")
-        if min_effective_samples < 1:
-            raise ValueError("min_effective_samples must be >= 1")
         if not (0.0 <= prune_epsilon < 1.0):
             raise ValueError("prune_epsilon must be in [0, 1)")
         if weight_threshold is not None and not (0.0 <= weight_threshold < 1.0):
@@ -302,7 +290,6 @@ class NeuralBeliefLRFFTrainer:
         u, x, xp = _validate_data(data, model)
         if initial_belief.dtype_device() != inner.dtype_device():
             raise ValueError("initial_belief and model must have the same dtype/device")
-
         self.initial_belief = initial_belief
         self.model = model
         self.inner = inner
@@ -314,11 +301,10 @@ class NeuralBeliefLRFFTrainer:
         self.importance_resampling = bool(importance_resampling)
         self.reweight_every = int(reweight_every)
         self.weight_batch_size = weight_batch_size
-        self.min_effective_samples = min_effective_samples
+        self.weight_min_std = weight_min_std
         self.grad_clip = grad_clip
         self.verbose = verbose
         self.training_timer: TrainingTimer | None = None
-
         if input_density is None:
             input_density, flow_losses = fit_state_density_flow(
                 x, epochs=flow_epochs, batch_size=flow_batch_size,
@@ -332,21 +318,24 @@ class NeuralBeliefLRFFTrainer:
             for p in input_density.parameters():
                 p.requires_grad_(False)
             flow_losses = []
-
         self.input_density = input_density
         self.flow_losses = flow_losses
-
         with torch.no_grad():
             self._log_mu = torch.cat([
                 input_density.log_density(chunk).reshape(-1)
-                for chunk in x.split(weight_batch_size)
+            for chunk in x.split(weight_batch_size)
             ])
             if not bool(torch.isfinite(self._log_mu).all()):
                 raise FloatingPointError("fitted input-density log probabilities are not finite")
-            self._init_weights, self._init_ess = importance_weights(
-                initial_belief, x, self._log_mu, eval_batch_size=weight_batch_size
+            self._init_weights, self._init_ess, self._init_log_total = _importance_statistics(
+                self._weight_belief(initial_belief), x, self._log_mu, eval_batch_size=weight_batch_size
             )
             self._refresh_init_filtered()
+
+    def _weight_belief(self, belief: LinearFF) -> LinearFF:
+        if self.weight_min_std is None:
+            return belief
+        return GaussianFFEncoder.clamp_belief(belief, self.weight_min_std)
 
     def _filter_weights(self, weights: torch.Tensor) -> tuple[torch.Tensor | None, torch.Tensor]:
         if self.weight_threshold is not None:
@@ -357,9 +346,22 @@ class NeuralBeliefLRFFTrainer:
 
     def _refresh_init_filtered(self) -> None:
         self._init_kept_idx, self._init_kept_w = self._filter_weights(self._init_weights)
+        self._init_kept_log_total = self._retained_log_total(
+            self._init_weights, self._init_kept_idx, self._init_log_total
+        )
+
+    @staticmethod
+    def _retained_log_total(
+        weights: torch.Tensor, kept_idx: torch.Tensor | None, log_total: torch.Tensor,
+    ) -> torch.Tensor:
+        # Pruning selects pairs using within-belief weights. Preserve the raw
+        # mass of the retained pairs, not the mass of the removed pairs.
+        if kept_idx is None:
+            return log_total
+        return log_total + weights[kept_idx].sum().log()
 
     def set_importance_resampling(self, enabled: bool = True) -> "NeuralBeliefLRFFTrainer":
-        """Toggle importance resampling (multinomial draws with uniform minibatch weights)."""
+        """Toggle stratified importance resampling with pooled belief masses."""
         self.importance_resampling = bool(enabled)
         return self
 
@@ -381,67 +383,90 @@ class NeuralBeliefLRFFTrainer:
     def _should_reweight(self, step: int) -> bool:
         return step == 0 or (self.reweight_every > 0 and step % self.reweight_every == 0)
 
+    @torch.no_grad()
     def _rollout_and_reweight(
         self,
         all_actions: list[list[torch.Tensor]],
         active_horizon: int,
-    ) -> tuple[list[tuple[LinearFF, torch.Tensor | None, torch.Tensor, int]], int, list[float]]:
-        self.model.eval()
-        step_ess: list[float] = []
-        active: list[tuple[LinearFF, torch.Tensor | None, torch.Tensor, int]] = []
-        init_active_count = 0
-        with torch.no_grad():
-            for actions in all_actions:
-                current = self.initial_belief
-                for step_idx in range(active_horizon):
-                    if step_idx == 0:
-                        step_ess.append(self._init_ess)
-                        if self._init_ess >= self.min_effective_samples:
-                            init_active_count += 1
-                    else:
-                        w, ess = importance_weights(
-                            current, self.x, self._log_mu,
-                            eval_batch_size=self.weight_batch_size,
-                        )
-                        step_ess.append(ess)
-                        if ess >= self.min_effective_samples:
-                            kept_idx, kept_w = self._filter_weights(w)
-                            active.append((current, kept_idx, kept_w, 1))
-                    if step_idx + 1 < active_horizon:
-                        if self.wrap is None:
-                            current = self.inner.propagate(current, actions[step_idx])
-                        else:
-                            current = _affine_linear_ff(
-                                self.inner.propagate(
-                                    _affine_linear_ff(current, self.wrap), actions[step_idx]
-                                ),
-                                self.wrap,
-                                inverse=True,
-                            )
+    ) -> tuple[list[tuple[LinearFF, torch.Tensor | None, torch.Tensor, float]], list[float]]:
+        """Collect the rollout pool and normalize its retained joint weights.
 
-        if init_active_count > 0:
-            active.insert(
-                0, (self.initial_belief, self._init_kept_idx, self._init_kept_w, init_active_count)
-            )
-        total_active = sum(mult for _, _, _, mult in active)
-        if total_active == 0:
-            raise ValueError(
-                "all rollout beliefs have low effective sample size; "
-                "improve dataset coverage or lower min_effective_samples"
-            )
-        return active, total_active, step_ess
+        Each active entry contains (belief, kept_indices, conditional_weights,
+        pooled_belief_mass). The product of the last two is the pooled pair
+        weight. The initial belief is shared across rollouts; its multiplicity
+        is included in its log mass rather than evaluating it repeatedly.
+        """
+        self.model.eval()
+        n_rollouts = len(all_actions)
+        step_ess: list[float] = []
+        entries = [(self.initial_belief, self._init_kept_idx, self._init_kept_w)]
+        log_masses = [self._init_kept_log_total + math.log(n_rollouts)]
+        for actions in all_actions:
+            current = self.initial_belief
+            for step_idx in range(active_horizon):
+                if step_idx == 0:
+                    step_ess.append(self._init_ess)
+                else:
+                    w, ess, log_total = _importance_statistics(
+                        self._weight_belief(current), self.x, self._log_mu,
+                        eval_batch_size=self.weight_batch_size,
+                    )
+                    step_ess.append(ess)
+                    kept_idx, kept_w = self._filter_weights(w)
+                    entries.append((current, kept_idx, kept_w))
+                    log_masses.append(self._retained_log_total(w, kept_idx, log_total))
+                if step_idx + 1 < active_horizon:
+                    if self.wrap is None:
+                        current = self.inner.propagate(current, actions[step_idx])
+                    else:
+                        current = _affine_linear_ff(
+                            self.inner.propagate(
+                                _affine_linear_ff(current, self.wrap), actions[step_idx]
+                            ),
+                            self.wrap,
+                            inverse=True,
+                        )
+
+        # Stable global normalization: each log mass is log(sum_i raw_w_ij),
+        # including multiplicity and any optional pruning.
+        masses = torch.softmax(torch.stack(log_masses), dim=0)
+        active = []
+        marginal_weights = torch.zeros_like(self._log_mu, dtype=torch.float64)
+        for (belief, kept_idx, kept_w), mass in zip(entries, masses):
+            active.append((belief, kept_idx, kept_w, float(mass.item())))
+            if kept_idx is None:
+                marginal_weights.add_(mass * kept_w)
+            else:
+                marginal_weights.index_add_(0, kept_idx, mass * kept_w)
+        self._last_pooled_ess = float(
+            (marginal_weights.sum().square() / marginal_weights.square().sum()).item()
+        )
+        return active, step_ess
 
     def _step_optimizer(self, optimizer: torch.optim.Optimizer, batch_loss: torch.Tensor) -> None:
         if not bool(torch.isfinite(batch_loss)):
             raise FloatingPointError("conditional likelihood loss is not finite")
         if self.grad_clip is not None:
-            nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_clip)
+            grad_norm = nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_clip)
+            if not bool(torch.isfinite(grad_norm)):
+                raise FloatingPointError("conditional likelihood gradient is not finite")
+        else:
+            for p in self.model.parameters():
+                if p.grad is not None and not bool(torch.isfinite(p.grad).all()):
+                    raise FloatingPointError("conditional likelihood gradient is not finite")
         optimizer.step()
+        # Keep a trainable separable-affine scale invertible. Unconstrained
+        # updates can otherwise drive a coordinate scale through zero and make
+        # later belief log-densities non-finite.
+        if self.wrap is not None and self.wrap.trainable:
+            with torch.no_grad():
+                scale = self.wrap.scale
+                sign = torch.where(scale >= 0, torch.ones_like(scale), -torch.ones_like(scale))
+                scale.copy_(sign * scale.abs().clamp(0.25, 4.0))
 
     def _loss_step(
         self,
-        active: list[tuple[LinearFF, torch.Tensor | None, torch.Tensor, int]],
-        total_active: int,
+        active: list[tuple[LinearFF, torch.Tensor | None, torch.Tensor, float]],
         per_belief_idx: list[torch.Tensor],
         per_belief_w: list[torch.Tensor],
         optimizer: torch.optim.Optimizer,
@@ -451,14 +476,23 @@ class NeuralBeliefLRFFTrainer:
         optimizer.zero_grad(set_to_none=True)
         device, dtype = self.x.device, self.x.dtype
         batch_loss_val = torch.zeros((), device=device, dtype=dtype)
+        has_gradient = False
         for (belief, _, _, _), idx, w in zip(active, per_belief_idx, per_belief_w):
+            # Exact numerical zeros carry no objective mass. Avoid evaluating
+            # the kernel at irrelevant states or stepping AdamW on empty batches.
+            positive = w > 0
+            if not bool(positive.any()):
+                continue
+            idx, w = idx[positive], w[positive]
             belief_in = belief if self.wrap is None else _affine_linear_ff(belief, self.wrap)
             step_loss = -(w * self.model.log_density(
                 self.xp[idx], conditioner=self.x[idx], action=self.u[idx], belief=belief_in,
             )).sum()
             step_loss.backward()
+            has_gradient = True
             batch_loss_val = batch_loss_val + step_loss.detach()
-        self._step_optimizer(optimizer, batch_loss_val)
+        if has_gradient:
+            self._step_optimizer(optimizer, batch_loss_val)
         return batch_loss_val
 
     def _train_epoch_full(
@@ -471,20 +505,19 @@ class NeuralBeliefLRFFTrainer:
         n = self.x.shape[0]
         device, dtype = self.x.device, self.x.dtype
         cumulative_loss = torch.zeros((), device=device, dtype=dtype)
-        active: list[tuple[LinearFF, torch.Tensor | None, torch.Tensor, int]] = []
-        total_active = 0
+        active: list[tuple[LinearFF, torch.Tensor | None, torch.Tensor, float]] = []
         last_ess: list[float] = []
         batches = torch.randperm(n, device=device).split(batch_size)
         for step, indices in enumerate(batches):
             if self._should_reweight(step):
-                active, total_active, last_ess = self._rollout_and_reweight(all_actions, active_horizon)
+                active, last_ess = self._rollout_and_reweight(all_actions, active_horizon)
             ht_factor = n / indices.numel()
             per_idx = [indices for _ in active]
             per_w = [
-                weights[indices] * (ht_factor * (mult / total_active))
-                for _, _, weights, mult in active
+                weights[indices] * (ht_factor * mass)
+                for _, _, weights, mass in active
             ]
-            batch_loss = self._loss_step(active, total_active, per_idx, per_w, optimizer)
+            batch_loss = self._loss_step(active, per_idx, per_w, optimizer)
             cumulative_loss = cumulative_loss + batch_loss * (indices.numel() / n)
         return float(cumulative_loss.item()), last_ess
 
@@ -497,25 +530,25 @@ class NeuralBeliefLRFFTrainer:
     ) -> tuple[float, list[float]]:
         device, dtype = self.x.device, self.x.dtype
         cumulative_loss = torch.zeros((), device=device, dtype=dtype)
-        active, total_active, last_ess = self._rollout_and_reweight(all_actions, active_horizon)
+        active, last_ess = self._rollout_and_reweight(all_actions, active_horizon)
         n_steps = max((kept_idx.numel() + batch_size - 1) // batch_size
-                      for _, kept_idx, _, _ in active)
+            for _, kept_idx, _, _ in active)
         for step in range(n_steps):
             if step > 0 and self._should_reweight(step):
-                active, total_active, last_ess = self._rollout_and_reweight(all_actions, active_horizon)
+                active, last_ess = self._rollout_and_reweight(all_actions, active_horizon)
             per_idx: list[torch.Tensor] = []
             per_w: list[torch.Tensor] = []
-            for _, kept_idx, kept_w, mult in active:
+            for _, kept_idx, kept_w, mass in active:
                 n_kept = kept_idx.numel()
                 if n_kept <= batch_size:
                     idx, w_sub = kept_idx, kept_w
                 else:
                     sub = torch.randperm(n_kept, device=device)[:batch_size]
                     idx, w_sub = kept_idx[sub], kept_w[sub]
-                scale = (n_kept / idx.numel()) * (mult / total_active)
+                scale = (n_kept / idx.numel()) * mass
                 per_idx.append(idx)
                 per_w.append(w_sub * scale)
-            batch_loss = self._loss_step(active, total_active, per_idx, per_w, optimizer)
+            batch_loss = self._loss_step(active, per_idx, per_w, optimizer)
             cumulative_loss = cumulative_loss + batch_loss / n_steps
         return float(cumulative_loss.item()), last_ess
 
@@ -528,7 +561,7 @@ class NeuralBeliefLRFFTrainer:
     ) -> tuple[float, list[float]]:
         device, dtype = self.x.device, self.x.dtype
         cumulative_loss = torch.zeros((), device=device, dtype=dtype)
-        active, total_active, last_ess = self._rollout_and_reweight(all_actions, active_horizon)
+        active, last_ess = self._rollout_and_reweight(all_actions, active_horizon)
         n_pool = max(
             (kept_idx.numel() if kept_idx is not None else w.numel())
             for _, kept_idx, w, _ in active
@@ -536,19 +569,19 @@ class NeuralBeliefLRFFTrainer:
         n_steps = max(1, (n_pool + batch_size - 1) // batch_size)
         for step in range(n_steps):
             if step > 0 and self._should_reweight(step):
-                active, total_active, last_ess = self._rollout_and_reweight(all_actions, active_horizon)
+                active, last_ess = self._rollout_and_reweight(all_actions, active_horizon)
             per_idx: list[torch.Tensor] = []
             per_w: list[torch.Tensor] = []
-            for _, kept_idx, weights, mult in active:
+            for _, kept_idx, weights, mass in active:
                 drawn = torch.multinomial(weights, batch_size, replacement=True)
                 idx = kept_idx[drawn] if kept_idx is not None else drawn
                 w_unif = torch.full(
-                    (batch_size,), (mult / total_active) / batch_size,
-                    device=device, dtype=dtype,
+                    (batch_size,), mass / batch_size,
+                    device=device, dtype=torch.float64,
                 )
                 per_idx.append(idx)
                 per_w.append(w_unif)
-            batch_loss = self._loss_step(active, total_active, per_idx, per_w, optimizer)
+            batch_loss = self._loss_step(active, per_idx, per_w, optimizer)
             cumulative_loss = cumulative_loss + batch_loss / n_steps
         return float(cumulative_loss.item()), last_ess
 
@@ -577,7 +610,6 @@ class NeuralBeliefLRFFTrainer:
             raise ValueError("lr_min_factor must be in (0, 1]")
         if not (0.0 <= curriculum_fraction < 1.0):
             raise ValueError("curriculum_fraction must be in [0, 1)")
-
         is_verbose = self.verbose if verbose is None else verbose
         optimizer = torch.optim.AdamW(
             self.model.parameters(), lr=learning_rate, weight_decay=weight_decay
@@ -592,14 +624,13 @@ class NeuralBeliefLRFFTrainer:
         self.training_timer = TrainingTimer(n_groups=1, iterations=epochs, epochs_per_group=[1])
         self.training_timer.initialize()
         start = time.monotonic()
-
         losses: list[float] = []
         ess_history: list[list[float]] = []
+        pooled_ess_history: list[float] = []
         action_history: list[torch.Tensor] = []
         all_actions: list[list[torch.Tensor]] = []
         current_actions: torch.Tensor | None = None
         ramp_epochs = max(1, int(curriculum_fraction * epochs)) if curriculum_fraction > 0.0 else 0
-
         for epoch in range(epochs):
             epoch_start = time.monotonic()
             if ramp_epochs > 0 and self.horizon > 1:
@@ -608,7 +639,6 @@ class NeuralBeliefLRFFTrainer:
                 )
             else:
                 active_horizon = self.horizon
-
             resampled = (epoch % resample_every == 0)
             if resampled:
                 all_actions = _sample_rollout_actions(
@@ -616,7 +646,6 @@ class NeuralBeliefLRFFTrainer:
                 )
                 stacked_actions = torch.stack([torch.stack(a) for a in all_actions]).detach().cpu()
                 current_actions = stacked_actions[0] if n_rollouts == 1 else stacked_actions
-
             action_history.append(current_actions)
             if self.importance_resampling:
                 cumulative, last_ess = self._train_epoch_resampled(
@@ -630,14 +659,12 @@ class NeuralBeliefLRFFTrainer:
                 cumulative, last_ess = self._train_epoch_full(
                     all_actions, active_horizon, batch_size, optimizer
                 )
-
             if scheduler is not None:
                 scheduler.step()
-
             epoch_elapsed = time.monotonic() - epoch_start
             self.training_timer.update_epoch(epoch_elapsed)
-
             ess_history.append(last_ess)
+            pooled_ess_history.append(self._last_pooled_ess)
             losses.append(cumulative)
             if progress_bar is not None:
                 ess_avg = sum(last_ess) / len(last_ess)
@@ -646,21 +673,20 @@ class NeuralBeliefLRFFTrainer:
                 h_tag = f" | H={active_horizon}/{self.horizon}" if ramp_epochs > 0 else ""
                 progress_bar.log_epoch(
                     f"epoch {epoch+1}/{epochs}{tag}{h_tag} | conditional NLL {cumulative:.4f} | "
-                    f"ESS avg={ess_avg:.1f} min={ess_min:.1f} | time:{epoch_elapsed:.2f}s",
+                    f"ESS pooled={self._last_pooled_ess:.1f} | "
+                    f"individual avg={ess_avg:.1f} min={ess_min:.1f} | time:{epoch_elapsed:.2f}s",
                     self.training_timer,
                 )
             self.training_timer.update_iteration()
-
         if is_verbose:
             elapsed = time.monotonic() - start
             print(f"Completed in {elapsed:.2f}s; final conditional NLL: {losses[-1]:.4f}")
-
         return BeliefLRFFTrainingResult(
             model=self.model, input_density=self.input_density, flow_losses=self.flow_losses,
             losses=losses, effective_sample_sizes=ess_history,
             rollout_actions=action_history,
+            pooled_effective_sample_sizes=pooled_ess_history,
         )
-
 
 def train_neural_belief_lrff(
     initial_belief: LinearFF,
@@ -688,13 +714,12 @@ def train_neural_belief_lrff(
     flow_hidden_features: int = 32,
     rollout_actions: torch.Tensor | Callable[[int], torch.Tensor] | None = None,
     weight_batch_size: int = 2048,
-    min_effective_samples: float = 8.0,
+    weight_min_std: float | Sequence[float] | torch.Tensor | None = None,
     grad_clip: float | None = 10.0,
     input_density: DensityModel | None = None,
     verbose: bool = False,
 ) -> BeliefLRFFTrainingResult:
     """Learn controlled belief-conditional dynamics from offline (u, x, xp) data.
-
     Convenience wrapper around :class:`NeuralBeliefLRFFTrainer`.
     """
     trainer = NeuralBeliefLRFFTrainer(
@@ -712,7 +737,7 @@ def train_neural_belief_lrff(
         flow_layers=flow_layers,
         flow_hidden_features=flow_hidden_features,
         weight_batch_size=weight_batch_size,
-        min_effective_samples=min_effective_samples,
+        weight_min_std=weight_min_std,
         grad_clip=grad_clip,
         input_density=input_density,
         verbose=verbose,

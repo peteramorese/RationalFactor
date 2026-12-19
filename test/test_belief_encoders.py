@@ -5,8 +5,9 @@ import torch
 
 from rational_factor.models.basis_functions import GaussianBasis, SeparableGaussianBasis
 from rational_factor.models.belief_encoders import (
-    BeliefEncoder, EvaluationEncoder, FactorFormInnerProductEncoder,
-    InnerProductEncoder, RidgeSplineEncoder,
+    BeliefEncoder, ClampedBeliefEncoder, EvaluationEncoder,
+    FactorFormInnerProductEncoder, GaussianFFEncoder, InnerProductEncoder,
+    LinearFFEncoder, MomentEncoder, RidgeSplineEncoder,
 )
 from rational_factor.models.factor_forms import LinearFF
 from rational_factor.models.parameters import FixedParameters, TrainableParameters, PositiveParameters
@@ -292,3 +293,99 @@ def test_ridge_spline_on_random_gaussian_linearff():
         out.square().mean().backward()
         assert torch.isfinite(encoder.directions.grad).all()
         assert encoder.directions.grad.abs().sum() > 0
+
+
+def test_clamp_linear_ff_std_separable_and_full_gaussian():
+    # Separable Gaussian belief with one narrow axis and one wide axis.
+    means = torch.tensor([[[0.5, -0.5], [1.0, 2.0]]], dtype=torch.float64)
+    stds = torch.tensor([[[0.05, 0.2], [0.8, 0.1]]], dtype=torch.float64)
+    basis = SeparableGaussianBasis(
+        TrainableParameters(trainable_init_values=means),
+        TrainableParameters(trainable_init_values=stds),
+    )
+    a = FixedParameters(torch.tensor([[0.4, 0.6]], dtype=torch.float64))
+    c = FixedParameters(torch.tensor([[0.7, 0.3]], dtype=torch.float64))
+    p = LinearFF(a, basis, c, basis, renormalize_h=False)
+
+    min_std = [0.5, 0.3]
+    clamped = GaussianFFEncoder.clamp_belief(p, min_std)
+    _, clamped_stds = clamped.phi.means_stds()
+    expected = torch.tensor([[[0.5, 0.5], [0.8, 0.3]]], dtype=torch.float64)
+    torch.testing.assert_close(clamped_stds, expected)
+    assert clamped.is_auto_normalized()
+    assert clamped.phi is clamped.psi
+
+    # Spread-out belief has strictly larger marginal variance along the clamped axis.
+    _, cov_orig = MomentEncoder.moments(p)
+    _, cov_clamped = MomentEncoder.moments(clamped)
+    assert cov_clamped[0, 0, 0] > cov_orig[0, 0, 0]
+
+    # Full-covariance Gaussian belief with per-axis and partial-zero clamping.
+    p_full = belief()
+    clamped_full = GaussianFFEncoder.clamp_belief(p_full, [1.5, 0.0])
+    _, cov_phi = clamped_full.phi.means_covariances()
+    _, cov_orig_phi = p_full.phi.means_covariances()
+    assert bool((torch.linalg.eigvalsh(cov_phi) > 0).all())
+    assert bool((cov_phi[..., 0, 0] >= 1.5**2 - 1e-10).all())
+    torch.testing.assert_close(cov_phi[..., 1, 1], cov_orig_phi[..., 1, 1])
+
+
+def test_encoders_with_min_std_and_clamped_wrapper():
+    torch.manual_seed(0)
+    means = torch.tensor([[[0.2, -0.3], [0.4, 0.1]]], dtype=torch.float64)
+    stds = torch.tensor([[[0.02, 0.03], [0.05, 0.04]]], dtype=torch.float64)
+    basis = SeparableGaussianBasis(FixedParameters(means), FixedParameters(stds))
+    a = FixedParameters(torch.tensor([[0.5, 0.5]], dtype=torch.float64))
+    c = FixedParameters(torch.tensor([[0.3, 0.7]], dtype=torch.float64))
+    p = LinearFF(a, basis, c, basis, renormalize_h=True)
+    min_std = [0.6, 0.4]
+    p_clamped = GaussianFFEncoder.clamp_belief(p, min_std)
+
+    for cls, kwargs in [
+        (MomentEncoder, dict(dim=2, encoding_dim=5, hidden_features=16, num_hidden_layers=1)),
+        (InnerProductEncoder, dict(dim=2, n_basis=4, encoding_dim=5, hidden_features=16, num_hidden_layers=1)),
+        (FactorFormInnerProductEncoder, dict(dim=2, n_basis=4, encoding_dim=5, hidden_features=16, num_hidden_layers=1)),
+        (EvaluationEncoder, dict(dim=2, n_points=4, encoding_dim=5, hidden_features=16, num_hidden_layers=1)),
+        (RidgeSplineEncoder, dict(dim=2, n_features=4, encoding_dim=5, hidden_features=16, num_hidden_layers=1)),
+    ]:
+        torch.manual_seed(7)
+        plain = cls(**kwargs).double()
+        torch.manual_seed(7)
+        direct = cls(**kwargs, min_std=min_std).double()
+        wrapped = ClampedBeliefEncoder(plain, min_std=min_std).double()
+
+        ref = plain.encode(p_clamped)
+        torch.testing.assert_close(direct.encode(p), ref)
+        torch.testing.assert_close(wrapped.encode(p), ref)
+        assert not torch.allclose(plain.encode(p), ref)
+
+
+def test_normalize_belief_handles_subnormalized_collision_beliefs():
+    means = torch.tensor([[[0.2, -0.3], [0.4, 0.1]]], dtype=torch.float64)
+    stds = torch.tensor([[[0.05, 0.08], [0.06, 0.07]]], dtype=torch.float64)
+    basis = SeparableGaussianBasis(FixedParameters(means), FixedParameters(stds))
+    a = FixedParameters(torch.tensor([[0.5, 0.5]], dtype=torch.float64))
+    c = torch.tensor([[0.3, 0.7]], dtype=torch.float64)
+    p_unit = LinearFF(a, basis, FixedParameters(c), basis, renormalize_h=True).absorb_norm_constant()
+    # Simulate a sub-normalized collision-conditional belief (total mass = 0.25, renormalize_h=False).
+    p_sub = LinearFF(
+        a, basis, FixedParameters(0.25 * p_unit.c()), basis, renormalize_h=False
+    )
+    min_std = [0.5, 0.4]
+
+    for cls, kwargs in [
+        (InnerProductEncoder, dict(dim=2, n_basis=4, encoding_dim=5, hidden_features=16, num_hidden_layers=1)),
+        (FactorFormInnerProductEncoder, dict(dim=2, n_basis=4, encoding_dim=5, hidden_features=16, num_hidden_layers=1)),
+        (EvaluationEncoder, dict(dim=2, n_points=4, encoding_dim=5, hidden_features=16, num_hidden_layers=1)),
+        (MomentEncoder, dict(dim=2, encoding_dim=5, hidden_features=16, num_hidden_layers=1)),
+        (RidgeSplineEncoder, dict(dim=2, n_features=4, encoding_dim=5, hidden_features=16, num_hidden_layers=1)),
+    ]:
+        torch.manual_seed(11)
+        enc_norm = cls(**kwargs, normalize_belief=True).double()
+        torch.testing.assert_close(enc_norm.encode(p_sub), enc_norm.encode(p_unit), atol=1e-10, rtol=1e-10)
+
+        torch.manual_seed(11)
+        enc_both = cls(**kwargs, min_std=min_std, normalize_belief=True).double()
+        torch.testing.assert_close(enc_both.encode(p_sub), enc_both.encode(p_unit), atol=1e-10, rtol=1e-10)
+
+

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import math
 from abc import ABC, abstractmethod
+from collections.abc import Sequence
 
 import torch
 
@@ -16,7 +17,7 @@ from .basis_functions import Basis, BSpline1DBasis, GaussianBasis, SeparableGaus
 from .density_model import DensityModel
 from .factor_forms import LinearFF
 from .mlp import MLP
-from .parameters import PSDMatrixParameters, TrainableParameters
+from .parameters import FixedParameters, PSDMatrixParameters, TrainableParameters
 
 
 class BeliefEncoder(torch.nn.Module, ABC):
@@ -30,8 +31,8 @@ class BeliefEncoder(torch.nn.Module, ABC):
         return self.encode(belief)
 
 
-class _LinearFFEncoder(BeliefEncoder):
-    """Common LinearFF validation and MLP construction."""
+class LinearFFEncoder(BeliefEncoder):
+    """Common LinearFF validation, optional belief normalization, and MLP construction."""
 
     def __init__(
         self,
@@ -40,12 +41,15 @@ class _LinearFFEncoder(BeliefEncoder):
         encoding_dim: int,
         hidden_features: int = 128,
         num_hidden_layers: int = 2,
+        *,
+        normalize_belief: bool = True,
     ):
         super().__init__()
         if dim < 1 or in_features < 1 or encoding_dim < 1:
             raise ValueError("dim, in_features and encoding_dim must be positive")
         self.dim = int(dim)
         self.encoding_dim = int(encoding_dim)
+        self.normalize_belief = bool(normalize_belief)
         self.network = MLP(
             in_features=in_features,
             out_features=encoding_dim,
@@ -54,13 +58,26 @@ class _LinearFFEncoder(BeliefEncoder):
             zero_init_last=False,  # allow gradients to reach the input locations immediately
         )
 
-    def _check_belief(self, belief: DensityModel) -> LinearFF:
+    @staticmethod
+    def normalize(belief: LinearFF) -> LinearFF:
+        """Return a unit-mass ``LinearFF`` with its normalization constant absorbed into ``c``."""
+        if not isinstance(belief, LinearFF):
+            raise TypeError(f"expected a LinearFF belief, got {type(belief).__name__}")
+        return belief.absorb_norm_constant()
+
+    def _validate_belief(self, belief: DensityModel) -> LinearFF:
         if not isinstance(belief, LinearFF):
             raise TypeError(f"expected a LinearFF belief, got {type(belief).__name__}")
         if belief.features != self.dim:
             raise ValueError(f"belief dimension {belief.features} != encoder dimension {self.dim}")
         if belief.phi.batch_size() != 1 or belief.psi.batch_size() != 1:
             raise ValueError("encoders currently require a singleton LinearFF parameter batch")
+        return belief
+
+    def _check_belief(self, belief: DensityModel) -> LinearFF:
+        belief = self._validate_belief(belief)
+        if self.normalize_belief:
+            belief = self.normalize(belief)
         return belief
 
     @staticmethod
@@ -71,7 +88,194 @@ class _LinearFFEncoder(BeliefEncoder):
         return values.reshape(1, -1)
 
 
-class _GaussianFeatureEncoder(_LinearFFEncoder):
+class GaussianFFEncoder(LinearFFEncoder):
+    """Base encoder for Gaussian LinearFF beliefs with optional basis-std clamping."""
+
+    _GAUSSIAN_BASES = (GaussianBasis, SeparableGaussianBasis)
+
+    def __init__(
+        self,
+        dim: int,
+        in_features: int,
+        encoding_dim: int,
+        hidden_features: int = 128,
+        num_hidden_layers: int = 2,
+        *,
+        min_std: float | Sequence[float] | torch.Tensor | None = None,
+        normalize_belief: bool = True,
+    ):
+        super().__init__(
+            dim,
+            in_features,
+            encoding_dim,
+            hidden_features,
+            num_hidden_layers,
+            normalize_belief=normalize_belief,
+        )
+        if min_std is not None:
+            self.register_buffer("_min_std", self._normalize_min_std(min_std, self.dim), persistent=False)
+        else:
+            self._min_std = None
+
+    @staticmethod
+    def _normalize_min_std(
+        min_std: float | Sequence[float] | torch.Tensor,
+        dim: int,
+        *,
+        dtype: torch.dtype | None = None,
+        device: torch.device | None = None,
+    ) -> torch.Tensor:
+        """Validate and broadcast ``min_std`` to shape ``(dim,)``."""
+        tensor = torch.as_tensor(min_std, dtype=dtype, device=device)
+        if not tensor.is_floating_point():
+            tensor = tensor.to(dtype=torch.get_default_dtype() if dtype is None else dtype)
+        if tensor.ndim == 0:
+            tensor = tensor.expand(dim).clone()
+        elif tensor.ndim == 1 and tensor.shape[0] == dim:
+            tensor = tensor.clone()
+        else:
+            raise ValueError(
+                f"min_std must be a scalar or 1D sequence of length {dim}, got shape {tuple(tensor.shape)}"
+            )
+        if not bool(torch.isfinite(tensor).all()) or bool((tensor < 0).any()):
+            raise ValueError("min_std entries must be finite and nonnegative")
+        return tensor
+
+    @staticmethod
+    def _clamp_gaussian_basis_std(
+        basis: GaussianBasis | SeparableGaussianBasis,
+        min_std: torch.Tensor,
+    ) -> GaussianBasis | SeparableGaussianBasis:
+        if isinstance(basis, SeparableGaussianBasis):
+            mu, std = basis.means_stds()
+            floor = min_std.to(device=std.device, dtype=std.dtype).view(1, -1, 1)
+            clamped_std = torch.maximum(std, floor)
+            return SeparableGaussianBasis(
+                FixedParameters(mu),
+                FixedParameters(clamped_std),
+                coeffs=basis.coeffs,
+            )
+
+        mu, cov = basis.means_covariances()
+        floor = min_std.to(device=cov.device, dtype=cov.dtype)
+        active = floor > 0
+        if not bool(active.any()):
+            return basis
+        if bool(active.all()):
+            inv_floor = floor.reciprocal()
+            scaled = cov * inv_floor[:, None] * inv_floor[None, :]
+            scaled = 0.5 * (scaled + scaled.transpose(-1, -2))
+            evals, evecs = torch.linalg.eigh(scaled)
+            clamped_scaled = (evecs * evals.clamp_min(1.0).unsqueeze(-2)) @ evecs.transpose(-1, -2)
+            clamped_cov = clamped_scaled * floor[:, None] * floor[None, :]
+            clamped_cov = 0.5 * (clamped_cov + clamped_cov.transpose(-1, -2))
+        else:
+            idx = active.nonzero(as_tuple=False).squeeze(-1)
+            sub_floor = floor[idx]
+            inv_floor = sub_floor.reciprocal()
+            sub = cov.index_select(-2, idx).index_select(-1, idx)
+            scaled = sub * inv_floor[:, None] * inv_floor[None, :]
+            scaled = 0.5 * (scaled + scaled.transpose(-1, -2))
+            evals, evecs = torch.linalg.eigh(scaled)
+            clamped_scaled = (evecs * evals.clamp_min(1.0).unsqueeze(-2)) @ evecs.transpose(-1, -2)
+            clamped_sub = clamped_scaled * sub_floor[:, None] * sub_floor[None, :]
+            delta_sub = clamped_sub - sub
+            delta = torch.zeros_like(cov)
+            delta[..., idx.unsqueeze(-1), idx.unsqueeze(0)] = delta_sub
+            clamped_cov = 0.5 * ((cov + delta) + (cov + delta).transpose(-1, -2))
+        return GaussianBasis(
+            FixedParameters(mu),
+            FixedParameters(clamped_cov),
+            coeffs=basis.coeffs,
+        )
+
+    @classmethod
+    def clamp_belief(
+        cls,
+        belief: LinearFF,
+        min_std: float | Sequence[float] | torch.Tensor,
+    ) -> LinearFF:
+        """Return a Gaussian ``LinearFF`` whose basis standard deviations are at least ``min_std``.
+
+        ``min_std`` may be a nonnegative scalar or a per-axis sequence/tensor of length
+        ``belief.features``. For ``SeparableGaussianBasis`` each component's standard
+        deviation along axis ``i`` is clamped to ``max(std_i, min_std_i)``. For full
+        ``GaussianBasis`` covariances, the minimum variance along each active axis is
+        enforced via an SPD-preserving Loewner update. The returned ``LinearFF`` is
+        auto-normalized so widening basis components preserves unit total mass.
+        """
+        if not isinstance(belief, LinearFF):
+            raise TypeError(f"expected a LinearFF belief, got {type(belief).__name__}")
+        if not isinstance(belief.phi, cls._GAUSSIAN_BASES) or not isinstance(belief.psi, cls._GAUSSIAN_BASES):
+            raise TypeError("GaussianFFEncoder requires Gaussian or SeparableGaussian belief bases")
+        dtype, device = belief.dtype_device()
+        floor = cls._normalize_min_std(min_std, belief.features, dtype=dtype, device=device)
+        if not bool((floor > 0).any()):
+            return belief
+        phi_clamped = cls._clamp_gaussian_basis_std(belief.phi, floor)
+        psi_clamped = (
+            phi_clamped
+            if belief.phi is belief.psi
+            else cls._clamp_gaussian_basis_std(belief.psi, floor)
+        )
+        return LinearFF(
+            FixedParameters(belief.a()),
+            phi_clamped,
+            FixedParameters(belief.c()),
+            psi_clamped,
+            numerical_tolerance=belief.numerical_tolerance,
+            renormalize_h=True,
+            register_modules=False,
+        )
+
+    def _check_belief(self, belief: DensityModel) -> LinearFF:
+        belief = self._validate_belief(belief)
+        if not isinstance(belief.phi, self._GAUSSIAN_BASES) or not isinstance(belief.psi, self._GAUSSIAN_BASES):
+            raise TypeError("GaussianFFEncoder requires Gaussian or SeparableGaussian belief bases")
+        if self._min_std is not None:
+            belief = self.clamp_belief(belief, self._min_std)
+        if self.normalize_belief:
+            belief = self.normalize(belief)
+        return belief
+
+
+class ClampedBeliefEncoder(BeliefEncoder):
+    """Wrap any ``BeliefEncoder`` to clamp incoming Gaussian ``LinearFF`` basis stds before encoding."""
+
+    def __init__(
+        self,
+        encoder: BeliefEncoder,
+        min_std: float | Sequence[float] | torch.Tensor,
+        *,
+        dim: int | None = None,
+    ):
+        super().__init__()
+        if not isinstance(encoder, BeliefEncoder):
+            raise TypeError(f"expected a BeliefEncoder, got {type(encoder).__name__}")
+        self.encoder = encoder
+        resolved_dim = getattr(encoder, "dim", None) if dim is None else int(dim)
+        if resolved_dim is not None:
+            floor = GaussianFFEncoder._normalize_min_std(min_std, resolved_dim)
+            self.register_buffer("_min_std", floor, persistent=False)
+            self._raw_min_std = None
+        else:
+            self._min_std = None
+            self._raw_min_std = min_std
+
+    def _prepare(self, belief: DensityModel) -> DensityModel:
+        floor = self._min_std if self._min_std is not None else self._raw_min_std
+        return GaussianFFEncoder.clamp_belief(belief, floor)
+
+    def features(self, belief: DensityModel) -> torch.Tensor:
+        if not hasattr(self.encoder, "features"):
+            raise AttributeError(f"{type(self.encoder).__name__} does not define features()")
+        return self.encoder.features(self._prepare(belief))
+
+    def encode(self, belief: DensityModel) -> torch.Tensor:
+        return self.encoder.encode(self._prepare(belief))
+
+
+class _GaussianFeatureEncoder(GaussianFFEncoder):
     """Shared construction/registration for a trainable full Gaussian xi basis."""
 
     def __init__(
@@ -85,8 +289,18 @@ class _GaussianFeatureEncoder(_LinearFFEncoder):
         feature_std: float = 1.0,
         hidden_features: int = 128,
         num_hidden_layers: int = 2,
+        min_std: float | Sequence[float] | torch.Tensor | None = None,
+        normalize_belief: bool = True,
     ):
-        super().__init__(dim, in_features, encoding_dim, hidden_features, num_hidden_layers)
+        super().__init__(
+            dim,
+            in_features,
+            encoding_dim,
+            hidden_features,
+            num_hidden_layers,
+            min_std=min_std,
+            normalize_belief=normalize_belief,
+        )
         if n_basis < 1:
             raise ValueError("n_basis must be positive")
         if xi is None:
@@ -108,13 +322,6 @@ class _GaussianFeatureEncoder(_LinearFFEncoder):
         params, coeffs = Basis.get_deduplicated_module_list([xi])
         self._xi_modules = torch.nn.ModuleList(dict.fromkeys([*params, *coeffs]))
 
-    def _gaussian_belief(self, belief: DensityModel) -> LinearFF:
-        belief = self._check_belief(belief)
-        valid = (GaussianBasis, SeparableGaussianBasis)
-        if not isinstance(belief.phi, valid) or not isinstance(belief.psi, valid):
-            raise TypeError("Gaussian inner-product encoders require Gaussian belief bases")
-        return belief
-
 
 class InnerProductEncoder(_GaussianFeatureEncoder):
     r"""Encode the full belief via ``z_i = integral xi_i(x) p(x) dx``.
@@ -134,16 +341,19 @@ class InnerProductEncoder(_GaussianFeatureEncoder):
         feature_std: float = 1.0,
         hidden_features: int = 128,
         num_hidden_layers: int = 2,
+        min_std: float | Sequence[float] | torch.Tensor | None = None,
+        normalize_belief: bool = True,
     ):
         super().__init__(
             dim, n_basis, encoding_dim, n_basis, xi=xi,
             feature_std=feature_std, hidden_features=hidden_features,
-            num_hidden_layers=num_hidden_layers,
+            num_hidden_layers=num_hidden_layers, min_std=min_std,
+            normalize_belief=normalize_belief,
         )
 
     def features(self, belief: DensityModel) -> torch.Tensor:
         """Return the analytical (batch, p) feature matrix before the MLP."""
-        belief = self._gaussian_belief(belief)
+        belief = self._check_belief(belief)
         omega3 = self.xi.Omega3(belief.phi, belief.psi)
         a = self._coefficients(belief.a)
         c = self._coefficients(belief.c)
@@ -177,11 +387,14 @@ class FactorFormInnerProductEncoder(_GaussianFeatureEncoder):
         feature_std: float = 1.0,
         hidden_features: int = 128,
         num_hidden_layers: int = 2,
+        min_std: float | Sequence[float] | torch.Tensor | None = None,
+        normalize_belief: bool = True,
     ):
         super().__init__(
             dim, n_basis, encoding_dim, 2 * n_basis, xi=xi,
             feature_std=feature_std, hidden_features=hidden_features,
-            num_hidden_layers=num_hidden_layers,
+            num_hidden_layers=num_hidden_layers, min_std=min_std,
+            normalize_belief=normalize_belief,
         )
 
     @staticmethod
@@ -199,7 +412,7 @@ class FactorFormInnerProductEncoder(_GaussianFeatureEncoder):
 
     def features(self, belief: DensityModel) -> torch.Tensor:
         """Return symmetric (1, 2*p) factor features, without Omega3."""
-        belief = self._gaussian_belief(belief)
+        belief = self._check_belief(belief)
         g = self._factor_features(self.xi, belief.phi, self._coefficients(belief.a))
         h = self._factor_features(self.xi, belief.psi, self._coefficients(belief.c))
         return torch.cat((g + h, g * h), dim=-1)
@@ -208,7 +421,7 @@ class FactorFormInnerProductEncoder(_GaussianFeatureEncoder):
         return self.network(self.features(belief))
 
 
-class EvaluationEncoder(_LinearFFEncoder):
+class EvaluationEncoder(GaussianFFEncoder):
     """Evaluate the LinearFF density at trainable points, then apply an MLP.
 
     Evaluating g and h at p points takes O(p*(n_g+n_h)) basis evaluations.
@@ -226,8 +439,18 @@ class EvaluationEncoder(_LinearFFEncoder):
         points: torch.Tensor | None = None,
         hidden_features: int = 128,
         num_hidden_layers: int = 2,
+        min_std: float | Sequence[float] | torch.Tensor | None = None,
+        normalize_belief: bool = True,
     ):
-        super().__init__(dim, n_points, encoding_dim, hidden_features, num_hidden_layers)
+        super().__init__(
+            dim,
+            n_points,
+            encoding_dim,
+            hidden_features,
+            num_hidden_layers,
+            min_std=min_std,
+            normalize_belief=normalize_belief,
+        )
         if n_points < 1:
             raise ValueError("n_points must be positive")
         if points is None:
@@ -245,70 +468,71 @@ class EvaluationEncoder(_LinearFFEncoder):
         return self.network(self.features(belief))
 
 
-def linear_ff_moments(belief: DensityModel) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute the exact analytical mean ``(1, d)`` and covariance ``(1, d, d)`` of a Gaussian LinearFF.
-
-    Since each pairwise product ``phi_i(x) * psi_j(x)`` of Gaussian basis
-    components is an unnormalized Gaussian with total mass ``Omega2_{ij}``,
-    a singleton ``LinearFF`` is a finite Gaussian mixture with weights
-    ``w_{ij} proportional to a_i * c_j * Omega2_{ij}``. This holds regardless of
-    whether ``belief`` is auto-normalized or sub-normalized (returning the
-    conditional moments of the normalized density).
-    """
-    if not isinstance(belief, LinearFF):
-        raise TypeError(f"expected a LinearFF belief, got {type(belief).__name__}")
-    if belief.phi.batch_size() != 1 or belief.psi.batch_size() != 1:
-        raise ValueError("linear_ff_moments requires a singleton LinearFF parameter batch")
-    valid = (GaussianBasis, SeparableGaussianBasis)
-    if not isinstance(belief.phi, valid) or not isinstance(belief.psi, valid):
-        raise TypeError("linear_ff_moments requires Gaussian or SeparableGaussian belief bases")
-
-    omega2 = belief.phi.Omega2(belief.psi).to_dense()  # (1, n_phi, n_psi)
-    a = _LinearFFEncoder._coefficients(belief.a)  # (1, n_phi)
-    c = _LinearFFEncoder._coefficients(belief.c)  # (1, n_psi)
-    w = omega2 * a.unsqueeze(-1) * c.unsqueeze(-2)  # (1, n_phi, n_psi)
-    eps = torch.finfo(w.dtype).tiny
-    w = w / w.sum(dim=(-2, -1), keepdim=True).clamp_min(eps)
-
-    if isinstance(belief.phi, SeparableGaussianBasis) and isinstance(belief.psi, SeparableGaussianBasis):
-        mu1, s1 = belief.phi.means_stds()  # (1, d, n_phi)
-        mu2, s2 = belief.psi.means_stds()  # (1, d, n_psi)
-        v1 = s1.square().unsqueeze(-1)  # (1, d, n_phi, 1)
-        v2 = s2.square().unsqueeze(-2)  # (1, d, 1, n_psi)
-        v_sum = (v1 + v2).clamp_min(eps)
-        v_prod = (v1 * v2) / v_sum  # (1, d, n_phi, n_psi)
-        mu_prod = (mu1.unsqueeze(-1) * v2 + mu2.unsqueeze(-2) * v1) / v_sum
-        mean = (w.unsqueeze(1) * mu_prod).sum(dim=(-2, -1))  # (1, d)
-        diff = mu_prod - mean.unsqueeze(-1).unsqueeze(-1)  # (1, d, n_phi, n_psi)
-        cov = torch.einsum("bij,bdij,beij->bde", w, diff, diff)
-        cov = cov + torch.diag_embed((w.unsqueeze(1) * v_prod).sum(dim=(-2, -1)))
-        return mean, cov
-
-    # General path supporting full-covariance GaussianBasis (or mixed full/separable).
-    mu1, cov1, _ = GaussianBasis._extract(belief.phi)  # (1, n_phi, d), (1, n_phi, d, d)
-    mu2, cov2, _ = GaussianBasis._extract(belief.psi)  # (1, n_psi, d), (1, n_psi, d, d)
-    prec1 = torch.linalg.inv(cov1)  # (1, n_phi, d, d)
-    prec2 = torch.linalg.inv(cov2)  # (1, n_psi, d, d)
-    prec_sum = prec1.unsqueeze(2) + prec2.unsqueeze(1)  # (1, n_phi, n_psi, d, d)
-    cov_prod = torch.linalg.inv(prec_sum)  # (1, n_phi, n_psi, d, d)
-    rhs1 = torch.einsum("bide,bie->bid", prec1, mu1).unsqueeze(2)
-    rhs2 = torch.einsum("bjde,bje->bjd", prec2, mu2).unsqueeze(1)
-    mu_prod = torch.einsum("bijde,bije->bijd", cov_prod, rhs1 + rhs2)  # (1, n_phi, n_psi, d)
-    mean = torch.einsum("bij,bijd->bd", w, mu_prod)  # (1, d)
-    diff = mu_prod - mean[:, None, None, :]  # (1, n_phi, n_psi, d)
-    cov = torch.einsum("bij,bijd,bije->bde", w, diff, diff) + torch.einsum("bij,bijde->bde", w, cov_prod)
-    return mean, cov
-
-
-class MomentEncoder(_LinearFFEncoder):
+class MomentEncoder(GaussianFFEncoder):
     """Encode a Gaussian LinearFF via its exact analytical mean and covariance.
 
     Computes the closed-form first and second moments ``(mean, cov)`` from
-    ``linear_ff_moments(belief)``, extracts ``[mean / mean_scale,
+    ``MomentEncoder.moments(belief)``, extracts ``[mean / mean_scale,
     upper_tri(cov) / cov_scale]``, and maps them through an MLP. Unlike fixed
     evaluation or inner-product probe points, moment features remain well-scaled
     and informative anywhere in state space as the belief translates.
     """
+
+    @staticmethod
+    def moments(belief: DensityModel) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute the exact analytical mean ``(1, d)`` and covariance ``(1, d, d)`` of a Gaussian LinearFF.
+
+        Since each pairwise product ``phi_i(x) * psi_j(x)`` of Gaussian basis
+        components is an unnormalized Gaussian with total mass ``Omega2_{ij}``,
+        a singleton ``LinearFF`` is a finite Gaussian mixture with weights
+        ``w_{ij} proportional to a_i * c_j * Omega2_{ij}``. This holds regardless of
+        whether ``belief`` is auto-normalized or sub-normalized (returning the
+        conditional moments of the normalized density).
+        """
+        if not isinstance(belief, LinearFF):
+            raise TypeError(f"expected a LinearFF belief, got {type(belief).__name__}")
+        if belief.phi.batch_size() != 1 or belief.psi.batch_size() != 1:
+            raise ValueError("linear_ff_moments requires a singleton LinearFF parameter batch")
+        if not isinstance(belief.phi, GaussianFFEncoder._GAUSSIAN_BASES) or not isinstance(
+            belief.psi, GaussianFFEncoder._GAUSSIAN_BASES
+        ):
+            raise TypeError("linear_ff_moments requires Gaussian or SeparableGaussian belief bases")
+
+        omega2 = belief.phi.Omega2(belief.psi).to_dense()  # (1, n_phi, n_psi)
+        a = LinearFFEncoder._coefficients(belief.a)  # (1, n_phi)
+        c = LinearFFEncoder._coefficients(belief.c)  # (1, n_psi)
+        w = omega2 * a.unsqueeze(-1) * c.unsqueeze(-2)  # (1, n_phi, n_psi)
+        eps = torch.finfo(w.dtype).tiny
+        w = w / w.sum(dim=(-2, -1), keepdim=True).clamp_min(eps)
+
+        if isinstance(belief.phi, SeparableGaussianBasis) and isinstance(belief.psi, SeparableGaussianBasis):
+            mu1, s1 = belief.phi.means_stds()  # (1, d, n_phi)
+            mu2, s2 = belief.psi.means_stds()  # (1, d, n_psi)
+            v1 = s1.square().unsqueeze(-1)  # (1, d, n_phi, 1)
+            v2 = s2.square().unsqueeze(-2)  # (1, d, 1, n_psi)
+            v_sum = (v1 + v2).clamp_min(eps)
+            v_prod = (v1 * v2) / v_sum  # (1, d, n_phi, n_psi)
+            mu_prod = (mu1.unsqueeze(-1) * v2 + mu2.unsqueeze(-2) * v1) / v_sum
+            mean = (w.unsqueeze(1) * mu_prod).sum(dim=(-2, -1))  # (1, d)
+            diff = mu_prod - mean.unsqueeze(-1).unsqueeze(-1)  # (1, d, n_phi, n_psi)
+            cov = torch.einsum("bij,bdij,beij->bde", w, diff, diff)
+            cov = cov + torch.diag_embed((w.unsqueeze(1) * v_prod).sum(dim=(-2, -1)))
+            return mean, cov
+
+        # General path supporting full-covariance GaussianBasis (or mixed full/separable).
+        mu1, cov1, _ = GaussianBasis._extract(belief.phi)  # (1, n_phi, d), (1, n_phi, d, d)
+        mu2, cov2, _ = GaussianBasis._extract(belief.psi)  # (1, n_psi, d), (1, n_psi, d, d)
+        prec1 = torch.linalg.inv(cov1)  # (1, n_phi, d, d)
+        prec2 = torch.linalg.inv(cov2)  # (1, n_psi, d, d)
+        prec_sum = prec1.unsqueeze(2) + prec2.unsqueeze(1)  # (1, n_phi, n_psi, d, d)
+        cov_prod = torch.linalg.inv(prec_sum)  # (1, n_phi, n_psi, d, d)
+        rhs1 = torch.einsum("bide,bie->bid", prec1, mu1).unsqueeze(2)
+        rhs2 = torch.einsum("bjde,bje->bjd", prec2, mu2).unsqueeze(1)
+        mu_prod = torch.einsum("bijde,bije->bijd", cov_prod, rhs1 + rhs2)  # (1, n_phi, n_psi, d)
+        mean = torch.einsum("bij,bijd->bd", w, mu_prod)  # (1, d)
+        diff = mu_prod - mean[:, None, None, :]  # (1, n_phi, n_psi, d)
+        cov = torch.einsum("bij,bijd,bije->bde", w, diff, diff) + torch.einsum("bij,bijde->bde", w, cov_prod)
+        return mean, cov
 
     def __init__(
         self,
@@ -319,9 +543,19 @@ class MomentEncoder(_LinearFFEncoder):
         cov_scale: float = 1.0,
         hidden_features: int = 128,
         num_hidden_layers: int = 2,
+        min_std: float | Sequence[float] | torch.Tensor | None = None,
+        normalize_belief: bool = True,
     ):
         in_features = dim + dim * (dim + 1) // 2
-        super().__init__(dim, in_features, encoding_dim, hidden_features, num_hidden_layers)
+        super().__init__(
+            dim,
+            in_features,
+            encoding_dim,
+            hidden_features,
+            num_hidden_layers,
+            min_std=min_std,
+            normalize_belief=normalize_belief,
+        )
         if mean_scale <= 0 or cov_scale <= 0:
             raise ValueError("mean_scale and cov_scale must be positive")
         self.mean_scale = float(mean_scale)
@@ -333,7 +567,7 @@ class MomentEncoder(_LinearFFEncoder):
     def features(self, belief: DensityModel) -> torch.Tensor:
         """Return scaled ``[mean, upper_tri(cov)]`` with shape ``(1, d + d*(d+1)//2)``."""
         belief = self._check_belief(belief)
-        mean, cov = linear_ff_moments(belief)
+        mean, cov = self.moments(belief)
         cov_tri = cov[:, self._tri_row, self._tri_col]
         return torch.cat((mean / self.mean_scale, cov_tri / self.cov_scale), dim=-1)
 
@@ -341,7 +575,10 @@ class MomentEncoder(_LinearFFEncoder):
         return self.network(self.features(belief))
 
 
-class RidgeSplineEncoder(_LinearFFEncoder):
+linear_ff_moments = MomentEncoder.moments
+
+
+class RidgeSplineEncoder(GaussianFFEncoder):
     r"""Encode a Gaussian LinearFF via ridge spline expectations.
 
     Feature ``k`` is ``E_{x ~ p}[f_k(u_k · x + b_k)]``, where ``f_k`` is a degree-1
@@ -361,8 +598,18 @@ class RidgeSplineEncoder(_LinearFFEncoder):
         knot_span: float = 3.0,
         hidden_features: int = 128,
         num_hidden_layers: int = 2,
+        min_std: float | Sequence[float] | torch.Tensor | None = None,
+        normalize_belief: bool = True,
     ):
-        super().__init__(dim, n_features, encoding_dim, hidden_features, num_hidden_layers)
+        super().__init__(
+            dim,
+            n_features,
+            encoding_dim,
+            hidden_features,
+            num_hidden_layers,
+            min_std=min_std,
+            normalize_belief=normalize_belief,
+        )
         if n_features < 1:
             raise ValueError("n_features must be positive")
         if n_knots < 2:
@@ -391,14 +638,6 @@ class RidgeSplineEncoder(_LinearFFEncoder):
 
     def unit_directions(self) -> torch.Tensor:
         return torch.nn.functional.normalize(self.directions, dim=-1, eps=1e-8)
-
-    def _gaussian_belief(self, belief: DensityModel) -> LinearFF:
-        belief = self._check_belief(belief)
-        valid = (GaussianBasis, SeparableGaussianBasis)
-        assert isinstance(belief.phi, valid) and isinstance(belief.psi, valid), (
-            "RidgeSplineEncoder requires LinearFF beliefs with Gaussian basis functions"
-        )
-        return belief
 
     def _expand_gmm(self, belief: LinearFF) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Expand ``g*h`` into mixture weights, means, and covariances.
@@ -526,7 +765,7 @@ class RidgeSplineEncoder(_LinearFFEncoder):
 
     def features(self, belief: DensityModel) -> torch.Tensor:
         """Return analytical ridge expectations with shape ``(1, n_features)``."""
-        belief = self._gaussian_belief(belief)
+        belief = self._check_belief(belief)
         weights, means, covs = self._expand_gmm(belief)
         return self.ridge_expectations(weights, means, covs)
 

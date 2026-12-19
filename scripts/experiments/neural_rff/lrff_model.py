@@ -196,6 +196,7 @@ def train_from_config(cfg: dict) -> Path:
         cov_scale=cfg["encoder_cov_scale"],
         hidden_features=cfg["encoder_hidden_features"],
         num_hidden_layers=cfg["encoder_hidden_layers"],
+        min_std=cfg.get("encoder_min_std"),
     )
     wrap = SeparableAffineTransform.identity(
         dim, trainable=bool(cfg["trainable_transform"]), dtype=dtype, device=device
@@ -231,6 +232,7 @@ def train_from_config(cfg: dict) -> Path:
         flow_layers=cfg["flow_layers"],
         flow_hidden_features=cfg["flow_hidden_features"],
         weight_batch_size=cfg["weight_batch_size"],
+        weight_min_std=cfg.get("weight_min_std"),
         verbose=True,
     )
 
@@ -247,6 +249,8 @@ def train_from_config(cfg: dict) -> Path:
         "trainable_transform": bool(result.model.transform.trainable),
         "transform_scale": result.model.transform.scale.detach().cpu().tolist(),
         "transform_shift": result.model.transform.shift.detach().cpu().tolist(),
+        "encoder_min_std": cfg.get("encoder_min_std"),
+        "weight_min_std": cfg.get("weight_min_std"),
         "config_path": cfg.get("config_path"),
         "notes": cfg.get("notes", ""),
     })
@@ -263,6 +267,7 @@ def train_from_config(cfg: dict) -> Path:
             "best_loss_init": best_loss_init,
             "losses": result.losses,
             "flow_losses": result.flow_losses,
+            "pooled_effective_sample_sizes": result.pooled_effective_sample_sizes,
             "peak_mem_gb": peak_mem_gb,
         },
         name=cfg["run_name"],

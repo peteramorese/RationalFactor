@@ -545,7 +545,7 @@ OPEN_LOOP_OBSERVABLE_PROBLEMS = {
     "icy_road_car": ControlledProblem(
         system=controlled_systems.ControlledIcyRoadCar(
             dt=0.3,
-            road_width=6.0,
+            road_width=7.5,
             road_length=30.0,
             # Ice is independent of the car and of the blocking obstacle.
             ice_patches=(
@@ -565,7 +565,7 @@ OPEN_LOOP_OBSERVABLE_PROBLEMS = {
         # On-road coverage so extra offline samples improve importance ESS.
         prev_state_sampler=make_uniform_state_sampler(
             low=torch.tensor([0.0, 0.0, -0.70, 1.0, -1.5, -0.80]),
-            high=torch.tensor([6.0, 30.0, 0.70, 9.5, 1.5, 0.80]),
+            high=torch.tensor([7.5, 30.0, 0.70, 9.5, 1.5, 0.80]),
         ),
         # Steering (rad) and longitudinal accel (m/s^2); braking is available.
         control_limits=Hyperrectangle(
@@ -584,12 +584,12 @@ OPEN_LOOP_OBSERVABLE_PROBLEMS = {
             [
                 {0: (0.40, 2.40), 1: (9.5, 12.5)},
                 {0: (-1e6, 0.0)},
-                {0: (6.0, 1e6)},
+                {0: (7.5, 1e6)},
             ],
         ),
         safe_set=Hyperrectangle(
             torch.tensor([0.0, 0.0, -0.90, 1.5, -1.2, -0.80]),
-            torch.tensor([6.0, 27.0, 0.90, 9.0, 1.2, 0.80]),
+            torch.tensor([7.5, 27.0, 0.90, 9.0, 1.2, 0.80]),
         ),
         n_timesteps=15,
         n_trajectories_test=2000,
@@ -1247,7 +1247,7 @@ BOUNDED_OPEN_LOOP_OBSERVABLE_PROBLEMS = {
     "icy_road_car": _make_bounded_ol_problem(
         system=controlled_systems.ControlledIcyRoadCar(
             dt=0.3,
-            road_width=6.0,
+            road_width=7.5,
             road_length=30.0,
             bounded_support=True,
             ice_patches=(

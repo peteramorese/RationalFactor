@@ -118,6 +118,7 @@ def _build_and_load(pkg: dict, device: torch.device):
         cov_scale=cfg["encoder_cov_scale"],
         hidden_features=cfg["encoder_hidden_features"],
         num_hidden_layers=cfg["encoder_hidden_layers"],
+        min_std=cfg.get("encoder_min_std"),
     )
     scale = cfg.get("transform_scale", [1.0] * dim)
     shift = cfg.get("transform_shift", [0.0] * dim)

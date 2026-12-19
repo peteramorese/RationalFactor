@@ -40,5 +40,6 @@
   "weight_batch_size": 2048,
   "reweight_every": 0,
   "transform": "separable_affine",
-  "trainable_transform": false
+  "trainable_transform": false,
+  "min_effective_samples": 8.0
 }
