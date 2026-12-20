@@ -112,6 +112,7 @@ class Basis:
         if hasattr(coeffs_vals, "to_dense"):
             return coeffs_vals.to_dense()
         return coeffs_vals 
+
     def params(self):
         return self._params
     
@@ -499,91 +500,6 @@ class SeparableGaussianBasis(SeparableBasis, NonnegativeBasis):
             mean_params=FixedParameters(mu[:, dims, :]),
             std_params=FixedParameters(std[:, dims, :]),
             coeffs=FixedParameters(Basis._coeff_tensor(self.coeffs())),
-        )
-
-    def product_basis(self, other_basis_factors: list["Basis"]) -> "SeparableGaussianBasis":
-        pass # TODO
-        """
-        Cartesian product of factor bases along the flattened product index.
-
-        Each factor is a *normalized* separable Gaussian PDF. Their pointwise product is
-        proportional to the Gaussian described by the returned ``params``. The ratio
-        ``product_k N_k / N_*`` (per axis, then multiplied across axes) and any factor ``coeffs``
-        are stored on the returned basis as ``coeffs`` (including the all-ones case when the
-        prefactor is trivial).
-        """
-        factors: list[SeparableGaussianBasis] = [self]
-        for other in other_basis_factors:
-            assert isinstance(other, SeparableGaussianBasis), "all factors must be SeparableGaussianBasis"
-            assert other.dim() == self.dim(), "Basis functions must have the same dimension"
-            factors.append(other)
-
-        n_factors = len(factors)
-        dtype, device = self.dtype_device()
-        dim = self.dim()
-
-        mus_stds = [basis.means_stds() for basis in factors]
-        n_per_factor = [basis.n_basis_functions() for basis in factors]
-
-        coeff_shape = [dim, *n_per_factor]
-        tau_sum = torch.zeros(coeff_shape, dtype=dtype, device=device)
-        mu_tau_sum = torch.zeros_like(tau_sum)
-        mu_sq_tau_sum = torch.zeros_like(tau_sum)
-        log_std_sum = torch.zeros_like(tau_sum)
-
-        log2pi = torch.log(torch.tensor(2.0 * torch.pi, dtype=dtype, device=device))
-
-        for k, (mu_k, std_k) in enumerate(mus_stds):
-            inv_var = 1.0 / (std_k * std_k)
-            view_shape = [dim] + [1] * n_factors
-            view_shape[k + 1] = n_per_factor[k]
-
-            mu_b = mu_k.reshape(view_shape)
-            inv_b = inv_var.reshape(view_shape)
-            std_b = std_k.reshape(view_shape)
-
-            tau_sum = tau_sum + inv_b
-            mu_tau_sum = mu_tau_sum + mu_b * inv_b
-            mu_sq_tau_sum = mu_sq_tau_sum + (mu_b * mu_b) * inv_b
-            log_std_sum = log_std_sum + torch.log(std_b)
-
-        n_total = 1
-        for n in n_per_factor:
-            n_total *= n
-
-        mu_star = mu_tau_sum / tau_sum
-        surplus = mu_sq_tau_sum - tau_sum * mu_star.square()
-        log_const_dim = (
-            -0.5 * float(n_factors - 1) * log2pi
-            - log_std_sum
-            - 0.5 * torch.log(tau_sum)
-            - 0.5 * surplus
-        )
-        log_const = log_const_dim.sum(dim=0)
-
-        sigma_star = torch.sqrt(1.0 / tau_sum)
-
-        mu_flat = mu_star.reshape(dim, n_total)
-        sigma_flat = sigma_star.reshape(dim, n_total)
-        log_const_flat = log_const.reshape(n_total)
-
-        coeff_terms = []
-        for basis in factors:
-            coeff_terms.append(basis.coeffs)
-
-        coeff_prod = torch.ones(n_per_factor, dtype=dtype, device=device)
-        for k, c_k in enumerate(coeff_terms):
-            view_shape = [1] * n_factors
-            view_shape[k] = n_per_factor[k]
-            coeff_prod = coeff_prod * c_k.reshape(view_shape)
-        coeffs_new = (coeff_prod * torch.exp(log_const_flat.reshape(n_per_factor))).reshape(n_total)
-
-        return SeparableGaussianBasis(
-            params=(
-                TrainableParameters.from_values(mu_flat, trainable=False),
-                self._params[1].with_fixed_values(sigma_flat),
-            ),
-            coeffs=PositiveParameters.from_values(coeffs_new, trainable=False),
         )
 
 
