@@ -88,6 +88,112 @@ class LinearFFEncoder(BeliefEncoder):
         return values.reshape(1, -1)
 
 
+class BeliefTokenizer(torch.nn.Module):
+    """Independently embed the raw parameters of each basis function.
+
+    ``basis_axis`` identifies the basis index in every parameter tensor;
+    axis 0 is the batch axis. A LinearFF input is tokenized using phi only.
+    Coefficients and belief normalization are never used.
+    """
+
+    def __init__(
+        self,
+        basis_param_dim: int,
+        embedding_dim: int = 128,
+        *,
+        basis_axis: int = -1,
+        hidden_features: int = 128,
+        num_hidden_layers: int = 2,
+    ):
+        super().__init__()
+        if basis_param_dim < 1 or embedding_dim < 1:
+            raise ValueError("basis_param_dim and embedding_dim must be positive")
+        self.basis_param_dim = basis_param_dim
+        self.basis_axis = basis_axis
+        self.embedding_dim = embedding_dim
+        self.embedding = MLP(
+            in_features=basis_param_dim,
+            out_features=embedding_dim,
+            hidden_features=hidden_features,
+            num_hidden_layers=num_hidden_layers,
+            zero_init_last=False,
+        )
+
+    def basis_parameters(self, basis: Basis) -> torch.Tensor:
+        """Return raw parameter tokens of shape (batch, n_basis, basis_param_dim)."""
+        batch, n = basis.batch_size(), basis.n_basis_functions()
+        if n < 1:
+            raise ValueError("basis must contain at least one function")
+        tokens = []
+        for provider in basis.params():
+            value = provider()
+            if hasattr(value, "to_dense"):
+                value = value.to_dense()
+            if not -value.ndim < self.basis_axis < value.ndim or self.basis_axis == 0:
+                raise ValueError("basis_axis must identify a non-batch parameter axis")
+            if value.shape[0] != batch or value.shape[self.basis_axis] != n:
+                raise ValueError("parameter shape does not match batch size and basis count")
+            tokens.append(value.movedim(self.basis_axis, 1).reshape(batch, n, -1))
+        if not tokens:
+            raise ValueError("basis.params() must provide per-basis parameters")
+        params = torch.cat(tokens, dim=-1)
+        if params.shape[-1] != self.basis_param_dim:
+            raise ValueError(f"expected {self.basis_param_dim} parameters per basis, got {params.shape[-1]}")
+        return params
+
+    def basis_embeddings(self, basis: Basis) -> torch.Tensor:
+        """Return independent embeddings, before self-attention."""
+        params = self.basis_parameters(basis)
+        return self.embedding(params.flatten(0, 1)).reshape(
+            *params.shape[:2], self.embedding_dim,
+        )
+
+    def forward(self, basis: Basis | LinearFF) -> torch.Tensor:
+        """Return independent tokens of shape (batch, n_basis, embedding_dim)."""
+        return self.basis_embeddings(basis.phi if isinstance(basis, LinearFF) else basis)
+
+
+class BasisAttentionEncoder(LinearFFEncoder):
+    """Aggregate shared basis tokens into a permutation-invariant belief encoding."""
+
+    def __init__(
+        self,
+        dim: int,
+        encoding_dim: int,
+        tokenizer: BeliefTokenizer,
+        *,
+        num_heads: int = 4,
+        hidden_features: int = 128,
+        num_hidden_layers: int = 2,
+    ):
+        embedding_dim = tokenizer.embedding_dim
+        if num_heads < 1 or embedding_dim % num_heads != 0:
+            raise ValueError("embedding_dim must be divisible by a positive num_heads")
+        super().__init__(
+            dim, embedding_dim, encoding_dim, hidden_features, num_hidden_layers,
+            normalize_belief=False,
+        )
+        self.tokenizer = tokenizer
+        self.attention = torch.nn.MultiheadAttention(
+            embedding_dim, num_heads, batch_first=True,
+        )
+
+    def _pool_tokens(self, e: torch.Tensor) -> torch.Tensor:
+        attended, _ = self.attention(e, e, e, need_weights=False)
+        return (e + attended).mean(dim=1)
+
+    def encode_tokens(self, e: torch.Tensor) -> torch.Tensor:
+        """Encode precomputed tokens without running the tokenizer again."""
+        return self.network(self._pool_tokens(e))
+
+    def features(self, belief: DensityModel) -> torch.Tensor:
+        belief = self._validate_belief(belief)
+        return self._pool_tokens(self.tokenizer(belief.phi))
+
+    def encode(self, belief: DensityModel) -> torch.Tensor:
+        return self.network(self.features(belief))
+
+
 class GaussianFFEncoder(LinearFFEncoder):
     """Base encoder for Gaussian LinearFF beliefs with optional basis-std clamping."""
 
