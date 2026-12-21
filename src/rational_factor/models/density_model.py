@@ -133,3 +133,15 @@ class MarkovTransitionModel(ConditionalDensityModel):
     def propagate_set_complement(self, belief: DensityModel, set: Hyperrectangle) -> DensityModel:
         raise NotImplementedError("propagate_set_complement not implemented")
 
+
+class ObservationModel(ConditionalDensityModel):
+    """Time-homogeneous conditional density that observes a state."""
+
+    def __init__(self, features: int, observation_features: int, batch_shape: tuple[int, ...] = (1,)):
+        super().__init__(features, observation_features, batch_shape)
+
+    def log_density(self, o: torch.Tensor, *, conditioner: torch.Tensor, **contexts: torch.Tensor):
+        raise NotImplementedError("log_density not implemented")
+
+    def update(self, belief: DensityModel, o: torch.Tensor, **contexts: torch.Tensor):
+        raise NotImplementedError("update not implemented")

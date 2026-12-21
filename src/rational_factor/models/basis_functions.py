@@ -80,6 +80,12 @@ class Basis:
     def forward(self, y : torch.Tensor, **context : torch.Tensor):
         raise NotImplementedError("__call__ is not implemented for this basis function")
 
+    def log_forward(self, y : torch.Tensor, **context : torch.Tensor):
+        val = self.forward(y, **context)
+        if bool((val < 0).any()):
+            raise ValueError("log_forward requires nonnegative basis values")
+        return val.clamp_min(torch.finfo(val.dtype).tiny).log()
+
     def __call__(self, y : torch.Tensor, **context : torch.Tensor):
         return self.forward(y, **context)
 
@@ -113,6 +119,14 @@ class Basis:
             return coeffs_vals.to_dense()
         return coeffs_vals 
 
+    @staticmethod
+    def _log_coeffs(coeffs_vals):
+        """Log of nonnegative basis coefficients."""
+        coeffs = Basis._coeff_tensor(coeffs_vals)
+        if bool((coeffs < 0).any()):
+            raise ValueError("return_log=True requires nonnegative basis coefficients")
+        return torch.log(coeffs)
+
     def params(self):
         return self._params
     
@@ -135,7 +149,7 @@ class Basis:
     def normalized(self):
         raise NotImplementedError("normalized is not implemented for this basis function")
     
-    def Omega1(self, domain: Hyperrectangle = None):
+    def Omega1(self, domain: Hyperrectangle = None, return_log: bool = False):
         '''
         Computes the integral of the basis functions.
         omega[i] = <this_i, 1>
@@ -143,10 +157,11 @@ class Basis:
         Args:
             domain : Hyperrectangle integration domain; if None, use the full support.
                 A batched domain ``(B, dim)`` yields a leading batch axis of size B.
+            return_log : if True, return log integrals (only defined for nonnegative values).
         '''
         raise NotImplementedError("Omega1 is not implemented for this basis function")
 
-    def Omega2(self, other: 'Basis', domain: Hyperrectangle = None):
+    def Omega2(self, other: 'Basis', domain: Hyperrectangle = None, return_log: bool = False):
         '''
         Computes the inner product matrix of the basis functions with another basis function vector. 
         omega[i, j] = <this_i, other_j>
@@ -155,10 +170,11 @@ class Basis:
             other : Basis function to compute the inner product with
             domain : Hyperrectangle integration domain; if None, use the full support.
                 A batched domain ``(B, dim)`` yields a Matrix with leading batch B.
+            return_log : if True, return a dense log-Gram tensor (only defined for nonnegative values).
         '''
         raise NotImplementedError("Omega2 is not implemented for this basis function")
 
-    def Omega3(self, other1: 'Basis', other2: 'Basis', domain: Hyperrectangle = None):
+    def Omega3(self, other1: 'Basis', other2: 'Basis', domain: Hyperrectangle = None, return_log: bool = False):
         '''
         Computes the inner product tensor of the basis functions with another basis function vector. 
         omega[i, j, k] = <this_i, other1_j, other2_k>
@@ -168,9 +184,10 @@ class Basis:
             other2 : Basis function to compute the inner product with
             domain : Hyperrectangle integration domain; if None, use the full support.
                 A batched domain ``(B, dim)`` yields a leading batch axis of size B.
+            return_log : if True, return log integrals (only defined for nonnegative values).
         '''
 
-    def Omega22(self, other: 'Basis', v : torch.Tensor = None, domain: Hyperrectangle = None):
+    def Omega22(self, other: 'Basis', v : torch.Tensor = None, domain: Hyperrectangle = None, return_log: bool = False):
         '''
         Returns a Matrix of shape (batch, n_self, n_self, n_other, n_other),
         with two leading matrix-batch index axes i,j:
@@ -181,6 +198,7 @@ class Basis:
             v : vector to contract with
             domain : Hyperrectangle integration domain; if None, use the full support.
                 A batched domain ``(B, dim)`` yields a leading batch axis of size B.
+            return_log : if True, return a dense log-Gram tensor (only defined for nonnegative values).
         '''
 
     def product_basis(self, other_basis_factors: list["Basis"]):
@@ -329,14 +347,20 @@ class SeparableBasis(Basis):
         batch = torch.broadcast_shapes(*(t.shape[:-2] for t in tensors))
         return tuple(t.expand(*batch, *t.shape[-2:]) for t in tensors)
 
-    def Omega1(self, domain: Hyperrectangle = None, **context : torch.Tensor):
+    def Omega1(self, domain: Hyperrectangle = None, return_log: bool = False, **context : torch.Tensor):
+        if return_log:
+            return self.Omega1_dim(domain, return_log=True, **context).sum(dim=1) + Basis._log_coeffs(self.coeffs(**context))
         if isinstance(self, NonnegativeBasis):
             return torch.exp(self.Omega1_dim(domain, return_log=True, **context).sum(dim=1)) * self.coeffs(**context)
-        else:
-            return self.Omega1_dim(domain, return_log=False, **context).prod(dim=1) * self.coeffs(**context)
+        return self.Omega1_dim(domain, return_log=False, **context).prod(dim=1) * self.coeffs(**context)
 
-    def Omega2(self, other : 'Basis', domain: Hyperrectangle = None, **context : torch.Tensor):
-        if isinstance(self, NonnegativeBasis):
+    def Omega2(self, other : 'Basis', domain: Hyperrectangle = None, return_log: bool = False, **context : torch.Tensor):
+        if return_log:
+            log_raw = self.Omega2_dim(other, domain, return_log=True, **context).sum(dim=1)
+            lc0 = Basis._log_coeffs(self.coeffs(**context))
+            lc1 = Basis._log_coeffs(other.coeffs(**context))
+            return log_raw + lc0[:, :, None] + lc1[:, None, :]
+        if isinstance(self, NonnegativeBasis) and isinstance(other, NonnegativeBasis):
             raw = torch.exp(self.Omega2_dim(other, domain, return_log=True, **context).sum(dim=1))
         else:
             raw = self.Omega2_dim(other, domain, return_log=False, **context).prod(dim=1)
@@ -345,11 +369,17 @@ class SeparableBasis(Basis):
             Basis._coeff_tensor(other.coeffs(**context))
         )
 
-    def Omega3(self, other1 : 'Basis', other2 : 'Basis', domain: Hyperrectangle = None, **context : torch.Tensor):
+    def Omega3(self, other1 : 'Basis', other2 : 'Basis', domain: Hyperrectangle = None, return_log: bool = False, **context : torch.Tensor):
+        if return_log:
+            log_core = self.Omega3_dim(other1, other2, domain, return_log=True, **context).sum(dim=1)
+            lc0 = Basis._log_coeffs(self.coeffs(**context))
+            lc1 = Basis._log_coeffs(other1.coeffs(**context))
+            lc2 = Basis._log_coeffs(other2.coeffs(**context))
+            return log_core + lc0[:, :, None, None] + lc1[:, None, :, None] + lc2[:, None, None, :]
         c0 = Basis._coeff_tensor(self.coeffs(**context))
         c1 = Basis._coeff_tensor(other1.coeffs(**context))
         c2 = Basis._coeff_tensor(other2.coeffs(**context))
-        if isinstance(self, NonnegativeBasis):
+        if all(isinstance(b, NonnegativeBasis) for b in (self, other1, other2)):
             core = torch.exp(self.Omega3_dim(other1, other2, domain, return_log=True, **context).sum(dim=1))
         else:
             core = self.Omega3_dim(other1, other2, domain, return_log=False, **context).prod(dim=1)
@@ -360,10 +390,21 @@ class SeparableBasis(Basis):
             * c2[:, None, None, :]
         )
 
-    def Omega22(self, other : 'Basis', domain: Hyperrectangle = None, **context : torch.Tensor):
+    def Omega22(self, other : 'Basis', domain: Hyperrectangle = None, return_log: bool = False, **context : torch.Tensor):
+        if return_log:
+            log_core = self.Omega22_dim(other, domain, return_log=True, **context).sum(dim=1)
+            lc1 = Basis._log_coeffs(self.coeffs(**context))
+            lc2 = Basis._log_coeffs(other.coeffs(**context))
+            return (
+                log_core
+                + lc1[:, :, None, None, None]
+                + lc1[:, None, :, None, None]
+                + lc2[:, None, None, :, None]
+                + lc2[:, None, None, None, :]
+            )
         c1 = Basis._coeff_tensor(self.coeffs(**context))
         c2 = Basis._coeff_tensor(other.coeffs(**context))
-        if isinstance(self, NonnegativeBasis):
+        if isinstance(self, NonnegativeBasis) and isinstance(other, NonnegativeBasis):
             core = torch.exp(self.Omega22_dim(other, domain, return_log=True, **context).sum(dim=1))
         else:
             core = self.Omega22_dim(other, domain, return_log=False, **context).prod(dim=1)
@@ -396,7 +437,10 @@ class SeparableGaussianBasis(SeparableBasis, NonnegativeBasis):
         out = self.eval_dim(y, **context).prod(dim=1)  # (batch, n_basis)
         return out * self.coeffs(**context)
 
-    def eval_dim(self, y: torch.Tensor, **context : torch.Tensor):
+    def log_forward(self, y: torch.Tensor, **context : torch.Tensor):
+        return self.eval_dim(y, return_log=True, **context).sum(dim=1) + Basis._log_coeffs(self.coeffs(**context))
+
+    def eval_dim(self, y: torch.Tensor, return_log: bool = False, **context : torch.Tensor):
         mu, std = self.means_stds(**context)  # (param_batch, dim, n_basis)
         self._check_eval_batch(y, param_leading=mu.shape[0])
         y_e = y[:, :, None]  # (batch, dim, 1)
@@ -404,7 +448,7 @@ class SeparableGaussianBasis(SeparableBasis, NonnegativeBasis):
         log_two_pi = y.new_tensor(2.0 * math.pi).log()
         # param_batch==1 broadcasts shared params over y's batch
         log_dim = -0.5 * (log_two_pi + 2.0 * torch.log(std) + ((y_e - mu) / std).square())
-        return torch.exp(log_dim)  # (batch, dim, n_basis)
+        return log_dim if return_log else torch.exp(log_dim)  # (batch, dim, n_basis)
 
     def supremum_bound(self, **context : torch.Tensor) -> torch.Tensor:
         """Product of per-coordinate Gaussian PDF maxima, shape ``(batch, n_basis)``.
@@ -425,30 +469,33 @@ class SeparableGaussianBasis(SeparableBasis, NonnegativeBasis):
         log_val = GaussianGram.log_gram((mu,), (std,), lows=lows_b, highs=highs_b)
         return log_val if return_log else torch.exp(log_val)
 
-    def Omega2(self, other: Basis, domain: Hyperrectangle = None, **context: torch.Tensor):
+    def Omega2(self, other: Basis, domain: Hyperrectangle = None, return_log: bool = False, **context: torch.Tensor):
         # Preserve the fast separable GaussianGram path for the old basis, but
         # allow mixed full/separable overlaps when a full Gaussian is involved.
         if isinstance(other, GaussianBasis):
             if domain is not None:
                 raise NotImplementedError("Mixed full-Gaussian box overlaps are not implemented")
-            value = other.Omega2(self, **context).to_dense().transpose(-1, -2)
-            return DenseMatrix(value)
-        return super().Omega2(other, domain=domain, **context)
+            value = other.Omega2(self, return_log=return_log, **context)
+            if return_log:
+                return value.transpose(-1, -2)
+            return DenseMatrix(value.to_dense().transpose(-1, -2))
+        return super().Omega2(other, domain=domain, return_log=return_log, **context)
 
     def Omega3(self, other1: Basis, other2: Basis, domain: Hyperrectangle = None,
-               **context: torch.Tensor):
+               return_log: bool = False, **context: torch.Tensor):
         if isinstance(other1, GaussianBasis) or isinstance(other2, GaussianBasis):
             if domain is not None:
                 raise NotImplementedError("Mixed full-Gaussian box overlaps are not implemented")
-            return GaussianBasis._gram_integral((self, other1, other2), **context)
-        return super().Omega3(other1, other2, domain=domain, **context)
+            return GaussianBasis._gram_integral((self, other1, other2), return_log=return_log, **context)
+        return super().Omega3(other1, other2, domain=domain, return_log=return_log, **context)
 
-    def Omega22(self, other: Basis, domain: Hyperrectangle = None, **context: torch.Tensor):
+    def Omega22(self, other: Basis, domain: Hyperrectangle = None, return_log: bool = False, **context: torch.Tensor):
         if isinstance(other, GaussianBasis):
             if domain is not None:
                 raise NotImplementedError("Mixed full-Gaussian box overlaps are not implemented")
-            return DenseMatrix(GaussianBasis._gram_integral((self, self, other, other), **context))
-        return super().Omega22(other, domain=domain, **context)
+            value = GaussianBasis._gram_integral((self, self, other, other), return_log=return_log, **context)
+            return value if return_log else DenseMatrix(value)
+        return super().Omega22(other, domain=domain, return_log=return_log, **context)
 
     def Omega2_dim(self, other: "SeparableGaussianBasis", domain: Hyperrectangle = None, return_log: bool = False, **context : torch.Tensor):
         assert isinstance(other, SeparableGaussianBasis), "other must be SeparableGaussianBasis"
@@ -556,7 +603,7 @@ class GaussianBasis(Basis, NonnegativeBasis):
             return mean.transpose(-1, -2), covariance, coeffs
         raise TypeError("expected GaussianBasis or SeparableGaussianBasis")
 
-    def forward(self, y: torch.Tensor, **context: torch.Tensor) -> torch.Tensor:
+    def _log_pdf(self, y: torch.Tensor, **context: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         mean, covariance, coeffs = self._gaussian_parameters(**context)
         if y.ndim != 2 or y.shape[-1] != self.dim():
             raise ValueError(f"y must have shape (n_data, {self.dim()})")
@@ -570,7 +617,15 @@ class GaussianBasis(Basis, NonnegativeBasis):
             + 2 * torch.log(torch.diagonal(chol, dim1=-2, dim2=-1)).sum(-1)
             + (delta * solve).sum(-1)
         )
+        return log_pdf, coeffs
+
+    def forward(self, y: torch.Tensor, **context: torch.Tensor) -> torch.Tensor:
+        log_pdf, coeffs = self._log_pdf(y, **context)
         return log_pdf.exp() * coeffs
+
+    def log_forward(self, y: torch.Tensor, **context: torch.Tensor) -> torch.Tensor:
+        log_pdf, coeffs = self._log_pdf(y, **context)
+        return log_pdf + Basis._log_coeffs(coeffs)
 
     def supremum_bound(self, **context: torch.Tensor) -> torch.Tensor:
         """Exact per-component Gaussian maxima, shape (batch, n_basis)."""
@@ -581,35 +636,40 @@ class GaussianBasis(Basis, NonnegativeBasis):
         )
         return log_peak.exp() * coeffs
 
-    def Omega1(self, domain: Hyperrectangle = None, **context: torch.Tensor):
+    def Omega1(self, domain: Hyperrectangle = None, return_log: bool = False, **context: torch.Tensor):
         if domain is not None:
             raise NotImplementedError("Box integrals of full-covariance Gaussians require a multivariate normal CDF")
+        if return_log:
+            return Basis._log_coeffs(self.coeffs(**context))
         return Basis._coeff_tensor(self.coeffs(**context))
 
     @staticmethod
-    def _gram_integral(bases: tuple[Basis, ...], **context: torch.Tensor) -> torch.Tensor:
+    def _gram_integral(bases: tuple[Basis, ...], return_log: bool = False, **context: torch.Tensor) -> torch.Tensor:
         """Delegate Gaussian product integration to FullGaussianGram."""
         if any(b.dim() != bases[0].dim() for b in bases):
             raise ValueError("all Gaussian bases must have the same dimension")
         return FullGaussianGram.gram(
-            *(GaussianBasis._extract(b, **context) for b in bases)
+            *(GaussianBasis._extract(b, **context) for b in bases),
+            return_log=return_log,
         )
 
-    def Omega2(self, other: Basis, domain: Hyperrectangle = None, **context: torch.Tensor):
+    def Omega2(self, other: Basis, domain: Hyperrectangle = None, return_log: bool = False, **context: torch.Tensor):
         if domain is not None:
             raise NotImplementedError("Box integrals of full-covariance Gaussians are not implemented")
-        return DenseMatrix(self._gram_integral((self, other), **context))
+        value = self._gram_integral((self, other), return_log=return_log, **context)
+        return value if return_log else DenseMatrix(value)
 
     def Omega3(self, other1: Basis, other2: Basis, domain: Hyperrectangle = None,
-               **context: torch.Tensor):
+               return_log: bool = False, **context: torch.Tensor):
         if domain is not None:
             raise NotImplementedError("Box integrals of full-covariance Gaussians are not implemented")
-        return self._gram_integral((self, other1, other2), **context)
+        return self._gram_integral((self, other1, other2), return_log=return_log, **context)
 
-    def Omega22(self, other: Basis, domain: Hyperrectangle = None, **context: torch.Tensor):
+    def Omega22(self, other: Basis, domain: Hyperrectangle = None, return_log: bool = False, **context: torch.Tensor):
         if domain is not None:
             raise NotImplementedError("Box integrals of full-covariance Gaussians are not implemented")
-        return DenseMatrix(self._gram_integral((self, self, other, other), **context))
+        value = self._gram_integral((self, self, other, other), return_log=return_log, **context)
+        return value if return_log else DenseMatrix(value)
 
     def marginal(self, marginal_dims: tuple[int, ...]) -> "GaussianBasis":
         dims = tuple(marginal_dims)
@@ -1182,17 +1242,20 @@ class BSpline1DBasis(Basis, NonnegativeBasis):
                 data[r, -off:] = diag
         return Banded(offsets, data)
 
-    def Omega1(self, domain: Hyperrectangle = None, **context: torch.Tensor):
+    def Omega1(self, domain: Hyperrectangle = None, return_log: bool = False, **context: torch.Tensor):
         if domain is not None:
             raise NotImplementedError("box integrals of B-splines are not implemented")
+        if return_log:
+            return torch.log(self._mass) + Basis._log_coeffs(self.coeffs(**context))
         return self._mass * Basis._coeff_tensor(self.coeffs(**context))
 
     def Omega2(
         self,
         other: "BSpline1DBasis",
         domain: Hyperrectangle = None,
+        return_log: bool = False,
         **context: torch.Tensor,
-    ) -> Banded:
+    ) -> Banded | torch.Tensor:
         if self._cellwise or (isinstance(other, BSpline1DBasis) and other._cellwise):
             raise NotImplementedError("Omega2 requires non-cellwise open-uniform bases")
         if not isinstance(other, BSpline1DBasis):
@@ -1208,8 +1271,13 @@ class BSpline1DBasis(Basis, NonnegativeBasis):
             hi = torch.as_tensor(domain.high, dtype=self._knots.dtype, device=self._knots.device).reshape(-1)[0]
             geom = self._pack_banded(self._cell_gram(lo, hi))
         data = geom.data.unsqueeze(0).expand(self._batch_size, -1, -1)
+        banded = Banded(geom.offsets, data)
+        if return_log:
+            lc0 = Basis._log_coeffs(self.coeffs(**context))
+            lc1 = Basis._log_coeffs(other.coeffs(**context))
+            return torch.log(banded.to_dense()) + lc0[:, :, None] + lc1[:, None, :]
         return (
-            Banded(geom.offsets, data)
+            banded
             .mul_diag_left(Basis._coeff_tensor(self.coeffs(**context)))
             .mul_diag_right(Basis._coeff_tensor(other.coeffs(**context)))
         )

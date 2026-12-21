@@ -175,7 +175,7 @@ class FullGaussianGram:
     """
 
     @staticmethod
-    def gram(*factors: tuple[torch.Tensor, torch.Tensor, torch.Tensor]) -> torch.Tensor:
+    def gram(*factors: tuple[torch.Tensor, torch.Tensor, torch.Tensor], return_log: bool = False) -> torch.Tensor:
         if not factors:
             raise ValueError("at least one Gaussian factor is required")
         d = factors[0][0].shape[-1]
@@ -198,7 +198,13 @@ class FullGaussianGram:
             total_linear = linear if total_linear is None else total_linear + linear
             total_constant = constant if total_constant is None else total_constant + constant
             total_logdet = logdet if total_logdet is None else total_logdet + logdet
-            amplitude = coeff if amplitude is None else amplitude * coeff
+            if return_log:
+                if bool((coeff < 0).any()):
+                    raise ValueError("return_log=True requires nonnegative coefficients")
+                log_coeff = torch.log(coeff)
+                amplitude = log_coeff if amplitude is None else amplitude + log_coeff
+            else:
+                amplitude = coeff if amplitude is None else amplitude * coeff
         if len(factors) == 1:
             return amplitude
         chol = torch.linalg.cholesky(total_precision)
@@ -209,6 +215,8 @@ class FullGaussianGram:
             + total_logdet + logdet_precision
             + total_constant - (total_linear * combined_mean).sum(-1)
         )
+        if return_log:
+            return log_overlap + amplitude
         return log_overlap.exp() * amplitude
 
 
