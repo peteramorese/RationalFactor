@@ -9,7 +9,7 @@ Run from the repository root:
     PYTHONPATH=src python scripts/experiments/neural_rff/run_lrff_benchmark.py
 
 Edit the settings at the top of this file to choose the phase or restrict the
-run to named configs. Checkpoints are written as ``lrff_model-<run_name>.pt``.
+run to named configs. Checkpoints are written as ``train_bc_model-<run_name>.pt``.
 """
 
 from __future__ import annotations
@@ -30,7 +30,7 @@ _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
-from lrff_model import list_config_paths, load_config, train_from_config
+from train_bc_model import list_config_paths, load_config, train_from_config
 from lrff_planner_gd import (
     _affine_linear_ff,
     _build_and_load as planner_build_and_load,
@@ -62,11 +62,8 @@ results_path = Path("benchmark_data/neural_rff/results.json")
 ROOT = Path(__file__).resolve().parents[3]
 RESULTS_DIR = ROOT / "benchmark_data" / "neural_rff"
 MODELS_DIR = ROOT / "models" / "experiments" / "neural_rff"
-LRFF_MODEL_SCRIPT = _SCRIPT_DIR / "lrff_model.py"
-
-
 def _ckpt_path(run_name: str) -> Path:
-    return MODELS_DIR / f"lrff_model-{run_name}.pt"
+    return MODELS_DIR / f"train_bc_model-{run_name}.pt"
 
 
 def _selected_configs() -> list[dict]:

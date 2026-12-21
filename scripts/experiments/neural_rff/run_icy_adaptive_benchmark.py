@@ -21,7 +21,7 @@ _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
-from lrff_model import load_config
+from train_bc_model import load_config
 from rational_factor.tools.checkpoint import load_model_package
 from run_lrff_benchmark import (
     RESULTS_DIR,

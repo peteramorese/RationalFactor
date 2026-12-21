@@ -1,12 +1,12 @@
-"""Load a saved NeuralBeliefLRFF model package and compare belief rollouts to MC.
+"""Load a belief-conditioned model package and compare rollouts to MC.
 
 Run from the repository root:
 
     PYTHONPATH=src python scripts/experiments/neural_rff/test_rollouts.py [model_name]
 
 Pass just the model's random name suffix (e.g. ``skill-million`` or ``million``);
-the ``lrff_model-`` prefix and ``models/experiments/neural_rff/`` directory are
-assumed automatically. If omitted, loads the most recent ``lrff_model-*.pt``.
+the ``train_bc_model-`` prefix and ``models/experiments/neural_rff/`` directory
+are assumed automatically. Older ``lrff_model-`` packages are also supported.
 """
 
 from __future__ import annotations
@@ -20,11 +20,10 @@ import matplotlib.pyplot as plt
 import numpy as np
 import torch
 
-from motion_planning.mdp import NeuralBeliefLRFF
+from motion_planning.architectures import build_belief_model
 from normalizing_flow.composite_model import CompositeConditionalModel
 from normalizing_flow.transforms import SeparableAffineTransform
 from rational_factor.models.basis_functions import SeparableGaussianBasis
-from rational_factor.models.belief_encoders import MomentEncoder
 from rational_factor.models.factor_forms import LinearFF
 from rational_factor.models.parameters import FixedParameters, PositiveParameters, TrainableParameters
 from rational_factor.systems.problems import OPEN_LOOP_OBSERVABLE_PROBLEMS
@@ -74,7 +73,10 @@ def _affine_linear_ff(belief: LinearFF, wrap: SeparableAffineTransform, *, inver
 
 def _resolve_checkpoint_path() -> Path:
     name = sys.argv[1] if len(sys.argv) > 1 else model_name
-    return resolve_model_package_path(__file__, name, prefix="lrff_model")
+    try:
+        return resolve_model_package_path(__file__, name, prefix="train_bc_model")
+    except FileNotFoundError:
+        return resolve_model_package_path(__file__, name, prefix="lrff_model")
 
 
 def _build_and_load(pkg: dict, device: torch.device):
@@ -111,15 +113,6 @@ def _build_and_load(pkg: dict, device: torch.device):
         renormalize_h=True,
     ).to(device=device, dtype=dtype)
 
-    encoder = MomentEncoder(
-        dim=dim,
-        encoding_dim=cfg["encoding_dim"],
-        mean_scale=cfg["encoder_mean_scale"],
-        cov_scale=cfg["encoder_cov_scale"],
-        hidden_features=cfg["encoder_hidden_features"],
-        num_hidden_layers=cfg["encoder_hidden_layers"],
-        min_std=cfg.get("encoder_min_std"),
-    )
     scale = cfg.get("transform_scale", [1.0] * dim)
     shift = cfg.get("transform_shift", [0.0] * dim)
     wrap = SeparableAffineTransform(
@@ -129,17 +122,7 @@ def _build_and_load(pkg: dict, device: torch.device):
         trainable=bool(cfg.get("trainable_transform", False)),
     )
     model = CompositeConditionalModel(
-        NeuralBeliefLRFF(
-            features=dim,
-            action_features=action_dim,
-            encoder=encoder,
-            n_g_basis=n_g_basis,
-            n_psi_basis=n_psi_basis,
-            hidden_features=cfg["model_hidden_features"],
-            num_hidden_layers=cfg["model_hidden_layers"],
-            min_std=cfg["model_min_std"],
-            center_psi_on_belief_mean=cfg["center_psi_on_belief_mean"],
-        ),
+        build_belief_model(cfg, dim, action_dim),
         context_features=dim,
         transform=wrap,
         transform_conditioner=True,
@@ -148,7 +131,7 @@ def _build_and_load(pkg: dict, device: torch.device):
     load_modules(pkg, {"belief": belief})
     saved_model = pkg["modules"]["model"]
     if any(k.startswith("base_density.") or k.startswith("transform.") for k in saved_model):
-        model.load_state_dict(saved_model, strict=False)
+        model.load_state_dict(saved_model, strict=True)
     else:
         model.base_density.load_state_dict(saved_model)
     belief.eval()

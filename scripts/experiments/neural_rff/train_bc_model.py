@@ -1,11 +1,13 @@
-"""Train an initial LinearFF belief and a belief-conditioned controlled RFF.
+"""Train an initial LinearFF belief and a selected belief-conditioned RFF.
 
 Run from the repository root:
 
-    PYTHONPATH=src python scripts/experiments/neural_rff/lrff_model.py
+    PYTHONPATH=src python scripts/experiments/neural_rff/train_bc_model.py [config]
 
-Hyperparameters come from a JSON file in ``configs/``. Change ``config_name``
-to train a different problem or variant.
+Hyperparameters come from a JSON file in ``configs/``. Its ``architecture``
+field selects ``neural_belief_lrff`` (default) or ``attention_lrff``; the model
+factory builds the matching encoder and transition model. Pass a config name
+on the command line, or change ``config_name`` below.
 """
 
 from __future__ import annotations
@@ -19,12 +21,11 @@ import matplotlib.pyplot as plt
 import torch
 from torch.utils.data import DataLoader, TensorDataset
 
-from motion_planning.mdp import NeuralBeliefLRFF
+from motion_planning.architectures import build_belief_model
 from motion_planning.train import train_neural_belief_lrff
 from normalizing_flow.composite_model import CompositeConditionalModel
 from normalizing_flow.transforms import SeparableAffineTransform
 from rational_factor.models.basis_functions import SeparableGaussianBasis
-from rational_factor.models.belief_encoders import MomentEncoder
 from rational_factor.models.factor_forms import LinearFF
 import rational_factor.models.loss as loss
 from rational_factor.models.parameters import PositiveParameters, param_group_iter
@@ -52,8 +53,6 @@ REQUIRED_CONFIG_KEYS = (
     "encoding_dim",
     "encoder_hidden_features",
     "encoder_hidden_layers",
-    "encoder_mean_scale",
-    "encoder_cov_scale",
     "model_hidden_features",
     "model_hidden_layers",
     "model_min_std",
@@ -108,6 +107,13 @@ def load_config(name_or_path: str | Path) -> dict:
         raise ValueError(f"{path.name}: only separable_affine transforms are supported")
     if cfg["problem_name"] not in OPEN_LOOP_OBSERVABLE_PROBLEMS:
         raise KeyError(f"{path.name}: unknown problem {cfg['problem_name']!r}")
+    cfg.setdefault("architecture", "neural_belief_lrff")
+    if cfg["architecture"] not in ("neural_belief_lrff", "attention_lrff"):
+        raise ValueError(f"{path.name}: unknown architecture {cfg['architecture']!r}")
+    if cfg["architecture"] == "neural_belief_lrff":
+        missing = [key for key in ("encoder_mean_scale", "encoder_cov_scale") if key not in cfg]
+        if missing:
+            raise KeyError(f"{path.name} is missing moment encoder keys: {missing}")
     cfg["config_path"] = str(path)
     return cfg
 
@@ -120,7 +126,7 @@ def list_config_paths(config_dir: Path = CONFIG_DIR) -> list[Path]:
 
 
 def train_from_config(cfg: dict) -> Path:
-    """Train and save ``lrff_model-<run_name>.pt`` from a loaded JSON config."""
+    """Train and save ``train_bc_model-<run_name>.pt`` from a loaded config."""
     torch.manual_seed(cfg["seed"])
     use_gpu = bool(cfg["use_gpu"])
     device = torch.device("cuda" if use_gpu and torch.cuda.is_available() else "cpu")
@@ -132,6 +138,8 @@ def train_from_config(cfg: dict) -> Path:
     action_dim = system.control_dim()
 
     x0 = problem.train_initial_state_data().to(dtype=dtype)
+    if cfg.get("max_initial_samples") is not None:
+        x0 = x0[:cfg["max_initial_samples"]]
     x0_dataloader = DataLoader(
         TensorDataset(x0),
         batch_size=cfg["init_batch_size"],
@@ -189,30 +197,14 @@ def train_from_config(cfg: dict) -> Path:
 
     raw_transitions = problem.train_state_transition_data()
     u, x, xp = [a.to(device=device, dtype=dtype) for a in raw_transitions]
-    encoder = MomentEncoder(
-        dim=dim,
-        encoding_dim=cfg["encoding_dim"],
-        mean_scale=cfg["encoder_mean_scale"],
-        cov_scale=cfg["encoder_cov_scale"],
-        hidden_features=cfg["encoder_hidden_features"],
-        num_hidden_layers=cfg["encoder_hidden_layers"],
-        min_std=cfg.get("encoder_min_std"),
-    )
+    if cfg.get("max_transition_samples") is not None:
+        count = cfg["max_transition_samples"]
+        u, x, xp = u[:count], x[:count], xp[:count]
     wrap = SeparableAffineTransform.identity(
         dim, trainable=bool(cfg["trainable_transform"]), dtype=dtype, device=device
     )
     model = CompositeConditionalModel(
-        NeuralBeliefLRFF(
-            features=dim,
-            action_features=action_dim,
-            encoder=encoder,
-            n_g_basis=cfg["n_g_basis"],
-            n_psi_basis=cfg["n_psi_basis"],
-            hidden_features=cfg["model_hidden_features"],
-            num_hidden_layers=cfg["model_hidden_layers"],
-            min_std=cfg["model_min_std"],
-            center_psi_on_belief_mean=cfg["center_psi_on_belief_mean"],
-        ),
+        build_belief_model(cfg, dim, action_dim),
         context_features=dim,
         transform=wrap,
         transform_conditioner=True,
@@ -241,9 +233,7 @@ def train_from_config(cfg: dict) -> Path:
         peak_mem_gb = torch.cuda.max_memory_allocated(device) / (1024**3)
         print(f"Peak GPU memory allocated: {peak_mem_gb:.2f} GiB")
 
-    saved_config = {
-        key: cfg[key] for key in REQUIRED_CONFIG_KEYS
-    }
+    saved_config = dict(cfg)
     saved_config.update({
         "transform": "separable_affine",
         "trainable_transform": bool(result.model.transform.trainable),
@@ -290,7 +280,9 @@ def train_from_config(cfg: dict) -> Path:
 
 
 def main():
-    cfg = load_config(config_name)
+    import sys
+
+    cfg = load_config(sys.argv[1] if len(sys.argv) > 1 else config_name)
     print(f"Loaded config {cfg['config_path']}")
     train_from_config(cfg)
 
